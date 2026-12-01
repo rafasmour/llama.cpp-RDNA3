@@ -5,10 +5,9 @@
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
-#include <algorithm>
 #include <type_traits>
 
-// NVIDIA (int8 MMA fragment layout, cp.async) and RDNA3 (int8 WMMA)
+// mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
 #if !defined(GGML_USE_MUSA)
 
 using namespace ggml_cuda_mma;
@@ -720,49 +719,83 @@ static __global__ void mul_mat_q_few(
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
 
-// RDNA3 version with WMMA. A WMMA multiplies 16x16 int8 matrices and both half-warps must hold the same A and B data:
-//   A = src1, lane l holds 16 consecutive values of column l%16.
-//   B = src0, lane l holds 16 consecutive values of row l%16.
-//   C: lane l holds the columns 2v + l/16, v = 0..7, of row l%16.
+// RDNA version with WMMA for up to 16 src1 columns. A WMMA multiplies 16x16 int8 matrices, see mma.cuh:
+//   A = src1, B = src0, C = A @ B.
+//   A and B: lane l holds the column resp. row l%16, the values [16k, 16k + 16) on RDNA3 and [8*(l/16), 8*(l/16) + 8) on RDNA4.
+//   C: lane l holds the src1 columns 2v + l/16 (RDNA3) resp. 8*(l/16) + v (RDNA4) of the src0 row l%16.
 // So the src0 scales of a row stay in the lane that decodes it, the src1 scales of the C columns come with the layout in quantize.cuh.
 // The lanes decode their rows straight from global memory. A ring as in mul_mat_q_few, filled through registers without cp.async, was slower.
+// A second group of 16 columns spills registers with ROCm 7.2.
 
 static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
     return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
 // the reduction over the warps
-static constexpr __host__ __device__ int mmq_few_wmma_nbytes_shared(const int ncg) {
-    return (MMQ_FEW_NWARPS - 1)*ncg*8*WARP_SIZE*sizeof(float);
-}
+static constexpr int MMQ_FEW_WMMA_NBYTES_SHARED = (MMQ_FEW_NWARPS - 1)*8*WARP_SIZE*sizeof(float);
 
-#if defined(RDNA3)
+#if defined(AMD_WMMA_AVAILABLE)
 
-typedef int mmq_few_int32x4_t __attribute__((__vector_size__(4*sizeof(int))));
-typedef int mmq_few_int32x8_t __attribute__((__vector_size__(8*sizeof(int))));
+// The A and B tiles of a lane for one WMMA, MIRRORED on RDNA3 where both half-warps hold the same data.
+#if defined(AMD_WMMA_256B_AVAILABLE)
+using mmq_few_tile_ab = tile<16, 4, int, DATA_LAYOUT_I_MAJOR_MIRRORED>;
+#else
+using mmq_few_tile_ab = tile<16, 4, int, DATA_LAYOUT_I_MAJOR>;
+#endif
+using mmq_few_tile_c = tile<16, 16, int, DATA_LAYOUT_J_MAJOR>;
 
-// The src1 fragments of a lane for one sub-block of a column group, see quantize.cuh.
+// int32 per lane and WMMA, 4 on RDNA3 and 2 on RDNA4
+static constexpr int MMQ_FEW_WMMA_NE = mmq_few_tile_ab::ne;
+
+// The src1 fragments of a lane for one sub-block, see quantize.cuh.
 struct mmq_few_wmma_y {
-    int4 qs[2];
-    int  ds[8];
+    int qs[2][MMQ_FEW_WMMA_NE]; // [hh] holds the values [16*hh, 16*hh + 16) of the WMMA
+    int ds[8];                  // d (D4) resp. (d, sum) (DS4) of the C columns, ds[v] of C.x[v]
 };
 
-// half: only the first 8 columns of the group are used, the others are zero and the C values v >= 4 are not needed.
-static __device__ __forceinline__ mmq_few_wmma_y mmq_few_wmma_load_y(const int4 * y, const int s, const bool half) {
+// The C registers of a lane, on RDNA3 the ones with v >= 4 hold only the columns >= 8.
+template <bool half>
+static constexpr int mmq_few_wmma_nv() {
+    return half && MMQ_FEW_WMMA_NE == 4 ? 4 : 8;
+}
+
+// half: only the first 8 columns are used, the others are zero.
+template <bool half>
+static __device__ __forceinline__ mmq_few_wmma_y mmq_few_wmma_load_y(const int4 * y, const int s) {
     const int m = threadIdx.x % 16;
     const int h = threadIdx.x / 16;
+
     mmq_few_wmma_y yf;
-    if (half && m >= MMQ_FEW_WMMA_NCOLS/2) {
-        yf.qs[0] = make_int4(0, 0, 0, 0);
-        yf.qs[1] = make_int4(0, 0, 0, 0);
+    if constexpr (MMQ_FEW_WMMA_NE == 2) {
+        // RDNA4: the lane holds the values [16*hh + 8*h, 16*hh + 8*h + 8) of column m.
+        // The src1 quantize kernel zeroes the columns beyond ne1, a branch to skip the unused ones is more expensive than the loads.
+        const int2 * y2 = (const int2 *) y;
+        const int2 q0 = y2[(s*MMQ_FEW_WMMA_NCOLS + m)*4 + 0 + h];
+        const int2 q1 = y2[(s*MMQ_FEW_WMMA_NCOLS + m)*4 + 2 + h];
+        yf.qs[0][0] = q0.x; yf.qs[0][1] = q0.y;
+        yf.qs[1][0] = q1.x; yf.qs[1][1] = q1.y;
+    } else if (half && m >= MMQ_FEW_WMMA_NCOLS/2) {
+        yf.qs[0][0] = 0; yf.qs[0][1] = 0; yf.qs[0][2] = 0; yf.qs[0][3] = 0;
+        yf.qs[1][0] = 0; yf.qs[1][1] = 0; yf.qs[1][2] = 0; yf.qs[1][3] = 0;
     } else {
-        yf.qs[0] = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 0];
-        yf.qs[1] = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 1];
+        const int4 q0 = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 0];
+        const int4 q1 = y[(s*MMQ_FEW_WMMA_NCOLS + m)*2 + 1];
+        yf.qs[0][0] = q0.x; yf.qs[0][1] = q0.y; yf.qs[0][2] = q0.z; yf.qs[0][3] = q0.w;
+        yf.qs[1][0] = q1.x; yf.qs[1][1] = q1.y; yf.qs[1][2] = q1.z; yf.qs[1][3] = q1.w;
     }
-    const int4 ds0 = y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 0];
-    const int4 ds1 = half ? make_int4(0, 0, 0, 0) : y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 1];
-    yf.ds[0] = ds0.x; yf.ds[1] = ds0.y; yf.ds[2] = ds0.z; yf.ds[3] = ds0.w;
-    yf.ds[4] = ds1.x; yf.ds[5] = ds1.y; yf.ds[6] = ds1.z; yf.ds[7] = ds1.w;
+
+    if constexpr (MMQ_FEW_WMMA_NE == 2) {
+        // RDNA4: C.x[v] is the column 8*h + v
+        const int4 d0 = y[8*MMQ_FEW_WMMA_NCOLS*2 + 4*s + 0 + h];
+        const int4 d1 = y[8*MMQ_FEW_WMMA_NCOLS*2 + 4*s + 2 + h];
+        yf.ds[0] = d0.x; yf.ds[1] = d1.x; yf.ds[2] = d0.y; yf.ds[3] = d1.y;
+        yf.ds[4] = d0.z; yf.ds[5] = d1.z; yf.ds[6] = d0.w; yf.ds[7] = d1.w;
+    } else {
+        const int4 ds0 = y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 0];
+        const int4 ds1 = half ? make_int4(0, 0, 0, 0) : y[8*MMQ_FEW_WMMA_NCOLS*2 + (s*2 + h)*2 + 1];
+        yf.ds[0] = ds0.x; yf.ds[1] = ds0.y; yf.ds[2] = ds0.z; yf.ds[3] = ds0.w;
+        yf.ds[4] = ds1.x; yf.ds[5] = ds1.y; yf.ds[6] = ds1.z; yf.ds[7] = ds1.w;
+    }
     return yf;
 }
 
@@ -799,17 +832,23 @@ static __device__ __forceinline__ void mmq_few_wmma_get_ints_b2(const char * p, 
     }
 }
 
-static __device__ __forceinline__ mmq_few_int32x8_t mmq_few_wmma(const int4 a, const int * b, const mmq_few_int32x8_t c) {
-    const mmq_few_int32x4_t va = {a.x, a.y, a.z, a.w};
-    const mmq_few_int32x4_t vb = {b[0], b[1], b[2], b[3]};
-    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, va, true, vb, c, false);
+static __device__ __forceinline__ void mmq_few_wmma(mmq_few_tile_c & C, const int * a, const int * b) {
+    mmq_few_tile_ab A;
+    mmq_few_tile_ab B;
+#pragma unroll
+    for (int l = 0; l < MMQ_FEW_WMMA_NE; ++l) {
+        A.x[l] = a[l];
+        B.x[l] = b[l];
+    }
+    mma(C, A, B);
 }
 
-// vec_dot: one unit of 256 values of row l%16, x points to its data in the ring, y to the src1 fragments of the unit.
-// b[8] is sub-block s of the row: b[0..3] are the values [0, 16), b[4..7] the values [16, 32).
+// vec_dot: one unit of 256 values of row l%16, x points to its data, y to the src1 fragments of the unit.
+// The decoders write sub-block s of the row to b[8], the int32 at index i holds the values [4i, 4i + 4).
+// One WMMA uses b + 4*hh + i0, with i0 = (4 - MMQ_FEW_WMMA_NE)*(l/16) the offset of the values of the lane.
 
-template <ggml_type type, int ncg, bool half_last>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x, const int4 * y, float (&sum)[ncg][8]) {
+template <ggml_type type, bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x, const int4 * y, float (&sum)[8]) {
     using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
     const block_t * bx = (const block_t *) __builtin_assume_aligned(x, 16);
 
@@ -827,8 +866,9 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
         }
     }
 
-    float sum_d[ncg][8] = {{0.0f}};
-    float sum_m[ncg][8] = {{0.0f}};
+    float sum_d[8] = {0.0f};
+    float sum_m[8] = {0.0f};
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         int qs[8];
@@ -848,37 +888,32 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
             }
             const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
             const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
+
+            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+            mmq_few_tile_c C;
+            mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
+            mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
 #pragma unroll
-            for (int c = 0; c < ncg; ++c) {
-                const bool half = half_last && c == ncg - 1;
-                const mmq_few_wmma_y yf = mmq_few_wmma_load_y(y + c*MMQ_FEW_WMMA_Q8_1_INT4, s, half);
-                mmq_few_int32x8_t C = {0};
-                C = mmq_few_wmma(yf.qs[0], b + 0, C);
-                C = mmq_few_wmma(yf.qs[1], b + 4, C);
-#pragma unroll
-                for (int v = 0; v < (half ? 4 : 8); ++v) {
-                    sum_d[c][v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C[v]*ls);
-                    sum_m[c][v] += m * mmq_few_wmma_get_sum(yf, v);
-                }
+            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
+                sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
             }
         }
     }
 #pragma unroll
-    for (int c = 0; c < ncg; ++c) {
-#pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            sum[c][v] += dm.x*sum_d[c][v] - dm.y*sum_m[c][v];
-        }
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += dm.x*sum_d[v] - dm.y*sum_m[v];
     }
 }
 
 // Q6_K has a scale per 16 values, one WMMA per half of a sub-block.
-template <int ncg, bool half_last>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x, const int4 * y, float (&sum)[ncg][8]) {
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x, const int4 * y, float (&sum)[8]) {
     const block_q6_K * bx = (const block_q6_K *) x;
     const float d = __half2float(bx->d);
 
-    float sum_d[ncg][8] = {{0.0f}};
+    float sum_d[8] = {0.0f};
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
 #pragma unroll
     for (int n = 0; n < 2; ++n) {
         int ql[2][8]; // [ql offset 0 or 32]
@@ -900,32 +935,28 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x,
             }
             const int sc_lo = (int8_t) (sc[j/2] >> (16*(j % 2) + 0)); // scale of the values [0, 16)
             const int sc_hi = (int8_t) (sc[j/2] >> (16*(j % 2) + 8)); // scale of the values [16, 32)
+
+            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+            mmq_few_tile_c C_lo;
+            mmq_few_tile_c C_hi;
+            mmq_few_wmma(C_lo, yf.qs[0], b + i0 + 0);
+            mmq_few_wmma(C_hi, yf.qs[1], b + i0 + 4);
 #pragma unroll
-            for (int c = 0; c < ncg; ++c) {
-                const bool half = half_last && c == ncg - 1;
-                const mmq_few_wmma_y yf = mmq_few_wmma_load_y(y + c*MMQ_FEW_WMMA_Q8_1_INT4, s, half);
-                const mmq_few_int32x8_t zero = {0};
-                const mmq_few_int32x8_t C_lo = mmq_few_wmma(yf.qs[0], b + 0, zero);
-                const mmq_few_int32x8_t C_hi = mmq_few_wmma(yf.qs[1], b + 4, zero);
-#pragma unroll
-                for (int v = 0; v < (half ? 4 : 8); ++v) {
-                    sum_d[c][v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo[v]*sc_lo + C_hi[v]*sc_hi);
-                }
+            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
             }
         }
     }
 #pragma unroll
-    for (int c = 0; c < ncg; ++c) {
-#pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            sum[c][v] += d*sum_d[c][v];
-        }
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
     }
 }
 
 // Q8_0 and IQ4_NL have a block with its own scale per 32 values.
-template <ggml_type type, int ncg, bool half_last>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q8_0_iq4_nl(const char * x, const int4 * y, float (&sum)[ncg][8]) {
+template <ggml_type type, bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q8_0_iq4_nl(const char * x, const int4 * y, float (&sum)[8]) {
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
         // a unit starts 16 byte aligned, the qs of every second block 2 bytes off a 4 byte boundary
@@ -946,45 +977,42 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q8_0_iq4_nl(const ch
             }
             d = __half2float(((const block_iq4_nl *) xa + s)->d);
         }
+
+        const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+        mmq_few_tile_c C;
+        mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
+        mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
 #pragma unroll
-        for (int c = 0; c < ncg; ++c) {
-            const bool half = half_last && c == ncg - 1;
-            const mmq_few_wmma_y yf = mmq_few_wmma_load_y(y + c*MMQ_FEW_WMMA_Q8_1_INT4, s, half);
-            mmq_few_int32x8_t C = {0};
-            C = mmq_few_wmma(yf.qs[0], b + 0, C);
-            C = mmq_few_wmma(yf.qs[1], b + 4, C);
-#pragma unroll
-            for (int v = 0; v < (half ? 4 : 8); ++v) {
-                sum[c][v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C[v]);
-            }
+        for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+            sum[v] += d*mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C.x[v]);
         }
     }
 }
 
-template <ggml_type type, int ncg, bool half_last>
-static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[ncg][8]) {
+template <ggml_type type, bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8]) {
     if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
-        mmq_few_wmma_vec_dot_q8_0_iq4_nl<type, ncg, half_last>(x, y, sum);
+        mmq_few_wmma_vec_dot_q8_0_iq4_nl<type, half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
-        mmq_few_wmma_vec_dot_q45_K<type, ncg, half_last>(x, y, sum);
+        mmq_few_wmma_vec_dot_q45_K<type, half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
-        mmq_few_wmma_vec_dot_q6_K<ncg, half_last>(x, y, sum);
+        mmq_few_wmma_vec_dot_q6_K<half>(x, y, sum);
     } else {
         static_assert(type == GGML_TYPE_COUNT, "unsupported type");
     }
 }
 
-#endif // defined(RDNA3)
+#endif // defined(AMD_WMMA_AVAILABLE)
 
-// The warps split K in units of 256 values, a block has 16 src0 rows. half_last: the last column group has at most 8 columns.
-template <ggml_type type, int ncg, bool half_last>
+// The warps split K in units of 256 values, a block has 16 src0 rows. half: at most 8 src1 columns.
+template <ggml_type type, bool half>
 __launch_bounds__(MMQ_FEW_NWARPS*WARP_SIZE, 1)
 static __global__ void mul_mat_q_few_wmma(
         const char * x, const int4 * y_ptr, float * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst) {
-#if defined(RDNA3)
+#if defined(AMD_WMMA_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = WARP_SIZE;
     constexpr int unit_size = mmq_few_unit_size(type);
@@ -999,24 +1027,21 @@ static __global__ void mul_mat_q_few_wmma(
 
     x   += int64_t(sample_dst/sample_ratio)*stride_sample_x + int64_t(channel_dst/channel_ratio)*stride_channel_x;
     dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
-    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*ncg*MMQ_FEW_WMMA_Q8_1_INT4;
+    const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*MMQ_FEW_WMMA_Q8_1_INT4;
 
     const char * xr = x + int64_t(min(row0 + int(threadIdx.x) % 16, nrows_x - 1))*stride_row_x;
 
-    float sum[ncg][8] = {{0.0f}};
+    float sum[8] = {0.0f};
     for (int iu = threadIdx.y; iu < nunits; iu += nwarps) {
-        mmq_few_wmma_vec_dot<type, ncg, half_last>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*ncg*MMQ_FEW_WMMA_Q8_1_INT4, sum);
+        mmq_few_wmma_vec_dot<type, half>(xr + int64_t(iu)*unit_size, y + int64_t(iu)*MMQ_FEW_WMMA_Q8_1_INT4, sum);
     }
 
-    // reduce the sums over the warps as one flat array
-    constexpr int nsum = ncg*8;
-    float * sum_flat = &sum[0][0];
-
+    // reduce the sums over the warps
     float * buf_sum = buf_sum_mmq_few_wmma;
     if (threadIdx.y > 0) {
 #pragma unroll
-        for (int i = 0; i < nsum; ++i) {
-            buf_sum[((threadIdx.y - 1)*nsum + i)*warp_size + threadIdx.x] = sum_flat[i];
+        for (int v = 0; v < 8; ++v) {
+            buf_sum[((threadIdx.y - 1)*8 + v)*warp_size + threadIdx.x] = sum[v];
         }
     }
     __syncthreads();
@@ -1026,20 +1051,17 @@ static __global__ void mul_mat_q_few_wmma(
 #pragma unroll
     for (int w = 0; w < nwarps - 1; ++w) {
 #pragma unroll
-        for (int i = 0; i < nsum; ++i) {
-            sum_flat[i] += buf_sum[(w*nsum + i)*warp_size + threadIdx.x];
+        for (int v = 0; v < 8; ++v) {
+            sum[v] += buf_sum[(w*8 + v)*warp_size + threadIdx.x];
         }
     }
 
-    const int i = row0 + threadIdx.x % 16;
+    const int i = row0 + mmq_few_tile_c::get_j(0);
 #pragma unroll
-    for (int c = 0; c < ncg; ++c) {
-#pragma unroll
-        for (int v = 0; v < (half_last && c == ncg - 1 ? 4 : 8); ++v) {
-            const int j = c*MMQ_FEW_WMMA_NCOLS + 2*v + threadIdx.x/16;
-            if (i < nrows_x && j < ncols_dst) {
-                dst[int64_t(j)*stride_col_dst + i] = sum[c][v];
-            }
+    for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+        const int j = mmq_few_tile_c::get_i(v);
+        if (i < nrows_x && j < ncols_dst) {
+            dst[int64_t(j)*stride_col_dst + i] = sum[v];
         }
     }
 #else
@@ -1047,7 +1069,7 @@ static __global__ void mul_mat_q_few_wmma(
         channel_ratio, stride_channel_x, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_dst);
     NO_DEVICE_CODE;
-#endif // defined(RDNA3)
+#endif // defined(AMD_WMMA_AVAILABLE)
 }
 
 // ggml_is_constant (static in ggml.c) on the tensor that a view points to
@@ -1127,18 +1149,17 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
     }
 }
 
-template <ggml_type type, int ncg, bool half_last>
+template <ggml_type type, bool half>
 static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    const int nunits        = ne00 / QK_K;
-    const int nbytes_shared = mmq_few_wmma_nbytes_shared(ncg);
+    const int nunits = ne00 / QK_K;
 
     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, ncg, half_last>, params,
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
+    ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
         (const char *) src0->data, src1_q, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
@@ -1148,44 +1169,59 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
 template <ggml_type type>
 static void launch_mul_mat_q_few_wmma_switch_ncols(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, cudaStream_t stream) {
-    const int64_t ncols = src1->ne[1];
-    if (ncols <= MMQ_FEW_WMMA_NCOLS/2) {
-        launch_mul_mat_q_few_wmma<type, 1, true>(src0, src1, dst, src1_q, stream);
-    } else if (ncols <= MMQ_FEW_WMMA_NCOLS) {
-        launch_mul_mat_q_few_wmma<type, 1, false>(src0, src1, dst, src1_q, stream);
+    if (src1->ne[1] <= MMQ_FEW_WMMA_NCOLS/2) {
+        launch_mul_mat_q_few_wmma<type, true>(src0, src1, dst, src1_q, stream);
     } else {
-        GGML_ASSERT(ncols <= MMQ_FEW_WMMA_NCOLS + MMQ_FEW_WMMA_NCOLS/2);
-        launch_mul_mat_q_few_wmma<type, 2, true>(src0, src1, dst, src1_q, stream);
+        launch_mul_mat_q_few_wmma<type, false>(src0, src1, dst, src1_q, stream);
     }
 }
 
-// Min. and max. number of src1 columns for RDNA3, 0 if the type is not supported. Tuned on the Radeon 8060S (gfx1151).
-// Below the min. MMVQ is faster. With Q8_0 and Q5_K MMQ is faster up to 16 columns, with Q6_K 2 column groups spill registers.
-static int2 mmq_few_wmma_ncols_range(const ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q4_K:   return make_int2( 3, 16);
-        case GGML_TYPE_Q5_K:   return make_int2( 3,  8);
-        case GGML_TYPE_Q6_K:   return make_int2( 6, 16);
-        case GGML_TYPE_Q8_0:   return make_int2(17, 24);
-        case GGML_TYPE_IQ4_NL: return make_int2( 7, 24);
-        default:               return make_int2( 0,  0);
+// Min. and max. number of src1 columns for RDNA3 and RDNA4, 0 if the type is not supported.
+// Below the min. MMVQ is faster, above the max. MMQ. Q8_0 would need more than 16 columns to beat MMQ.
+static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) { // tuned on the Radeon RX 9070 XT (gfx1201)
+        switch (type) {
+            case GGML_TYPE_Q4_K:   return make_int2(3, 16);
+            case GGML_TYPE_Q5_K:   return make_int2(3, 16);
+            case GGML_TYPE_Q6_K:   return make_int2(5, 16);
+            case GGML_TYPE_IQ4_NL: return make_int2(6, 16);
+            default:               return make_int2(0,  0);
+        }
+    }
+    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on the Radeon RX 7900 XTX (gfx1100)
+        switch (type) {
+            case GGML_TYPE_Q4_K:   return make_int2(2, 16);
+            case GGML_TYPE_Q5_K:   return make_int2(2, 16);
+            case GGML_TYPE_Q6_K:   return make_int2(5, 16);
+            case GGML_TYPE_IQ4_NL: return make_int2(5, 16);
+            case GGML_TYPE_Q8_0:   return make_int2(9, 16); // fork: tuned on the RX 7900 XT, MMQ is faster above 16 columns
+            default:               return make_int2(0,  0);
+        }
+    }
+    switch (type) { // tuned on the Radeon 8060S (gfx1151)
+        case GGML_TYPE_Q4_K:   return make_int2(3, 16);
+        case GGML_TYPE_Q5_K:   return make_int2(3,  8);
+        case GGML_TYPE_Q6_K:   return make_int2(6, 16);
+        case GGML_TYPE_IQ4_NL: return make_int2(7, 16);
+        default:               return make_int2(0,  0);
     }
 }
 
 static bool mmq_few_use_wmma(const int cc) {
-    return GGML_CUDA_CC_IS_RDNA3(cc);
+    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
 static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
+    GGML_ASSERT(ne11 <= MMQ_FEW_WMMA_NCOLS);
+
     cudaStream_t stream = ctx.stream();
 
     const int nunits = ne00 / QK_K;
-    const int ncg    = (ne11 + MMQ_FEW_WMMA_NCOLS - 1) / MMQ_FEW_WMMA_NCOLS;
 
-    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_WMMA_Q8_1_INT4);
-    quantize_mmq_few_wmma_q8_1_cuda((const float *) src1->data, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float),
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*MMQ_FEW_WMMA_Q8_1_INT4);
+    quantize_mmq_few_wmma_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
         ne11, ne12, ne13, stream);
 
     switch (src0->type) {
@@ -1212,15 +1248,15 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS;
 
-    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT( dst->type == GGML_TYPE_F32);
     GGML_ASSERT(nb00 == ggml_type_size(src0->type));
-    GGML_ASSERT(nb10 == sizeof(float));
+    GGML_ASSERT(nb10 == ggml_type_size(src1->type));
     GGML_ASSERT(nb0  == sizeof(float));
     GGML_ASSERT(ne00 % QK_K == 0);
 
     if (mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
-        GGML_ASSERT(ids == nullptr); // the WMMA kernel has no MUL_MAT_ID variant
+        GGML_ASSERT(!ids);
         ggml_cuda_mul_mat_q_few_wmma(ctx, src0, src1, dst);
         return;
     }
@@ -1247,14 +1283,14 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
         pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
-        quantize_mmq_few_id_q8_1_cuda((const float *) src1->data, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
-            ne00, nb11/sizeof(float), nb12/sizeof(float), ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max, stream);
+        quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
+            ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max, stream);
     } else {
         GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
 
         src1_q.alloc(int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
-        quantize_mmq_few_q8_1_cuda((const float *) src1->data, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float),
+        quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), ne10, nb11/nb10, nb12/nb10, nb13/nb10,
             ne11, ne12, ne13, stream);
     }
 
@@ -1295,16 +1331,12 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 #endif // GGML_CUDA_FORCE_CUBLAS
 
     if (mmq_few_use_wmma(cc)) {
-        // the WMMA kernel has no MUL_MAT_ID variant
         if (has_ids || !mmq_few_wmma_supported(type) || ne00 < 8*QK_K) {
             return 0;
         }
-        const int min_ncols = mmq_few_wmma_ncols_range(type).x;
-        if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
-            // RX 7900 XT: up to 6 columns the mat-vec kernel with its fused variants is as fast or faster, for Q8_0 up to 8
-            return type == GGML_TYPE_Q8_0 ? 9 : std::max(min_ncols, 7);
-        }
-        return min_ncols;
+        const int min_ncols = mmq_few_wmma_ncols_range(type, cc).x;
+        // fork: on the RX 7900 XT the mat-vec kernels with their fused variants are as fast or faster up to 6 columns
+        return GGML_CUDA_CC_IS_RDNA3_0(cc) && min_ncols != 0 ? std::max(min_ncols, 7) : min_ncols;
     }
 
     // NVIDIA Ampere to Blackwell
@@ -1349,7 +1381,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         return false;
     }
     if (mmq_few_use_wmma(cc)) {
-        if (src1->ne[1] > mmq_few_wmma_ncols_range(src0->type).y) {
+        if (src1->ne[1] > mmq_few_wmma_ncols_range(src0->type, cc).y || src0->ne[0] % QK_K != 0) {
             return false;
         }
         // the decoders read whole 4 byte values from 16 byte aligned units, Q6_K values 2 bytes at a time
