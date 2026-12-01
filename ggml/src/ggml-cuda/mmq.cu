@@ -509,7 +509,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             //   - for Q4_K with 4096 or more columns per row the F16 gemm on the dequantized weights is faster from a
             //     batch of 256 (prompt speed of a 9B model +6% with 512 columns, +9% with 1024). Narrower Q5_K
             //     matrices lose 1.5%, IQ2/IQ3 gain under 2% and stay on MMQ.
-            if (GGML_CUDA_CC_IS_RDNA3_0(cc) && ne01 > 0) {
+            if (GGML_CUDA_CC_IS_RDNA3_0(cc) && ne01 > 0 && type != GGML_TYPE_NVFP4) {
                 if (ne01 <= 64) {
                     return false;
                 }

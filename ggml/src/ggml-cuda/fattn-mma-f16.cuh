@@ -628,7 +628,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages  (DKQ, DV, ncols1, ncols2, use_sparse);
 
     // FIXME this is causing performance regressions on AMD/V100.
-#ifdef TURING_MMA_AVAILABLE
+    // The fork keeps it on for AMD WMMA: K/V rows are read through the index list of the launch (null without rows).
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr bool KV_indirection = true;
 #else
     constexpr bool KV_indirection = use_sparse;
@@ -1335,7 +1336,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int  nstages         = ggml_cuda_fattn_mma_get_nstages       (DKQ, DV, ncols1, ncols2, use_sparse);
 
     // FIXME this is causing performance regressions on AMD/V100.
-#ifdef TURING_MMA_AVAILABLE
+    // The fork keeps it on for AMD WMMA: K/V rows are read through the index list of the launch (null without rows).
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr bool KV_indirection = true;
 #else
     constexpr bool KV_indirection = use_sparse;
