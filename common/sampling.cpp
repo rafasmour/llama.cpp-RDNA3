@@ -175,6 +175,14 @@ size_t common_sampler_n_preselect(const common_params_sampling & params, size_t 
 
     size_t n_changed = params.logit_bias.size() + n_suppress;
 
+    // a greedy chain (see common_sampler_init) picks the largest logit, so it needs no other candidate
+    // as long as the samplers before it keep the largest one
+    const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+        params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f;
+
+    // with a greedy chain, the candidates that a top-k sampler keeps (0: no top-k sampler)
+    size_t n_top_k = 0;
+
     for (const auto & cnstr : params.samplers) {
         switch (cnstr) {
             case COMMON_SAMPLER_TYPE_PENALTIES:
@@ -192,18 +200,43 @@ size_t common_sampler_n_preselect(const common_params_sampling & params, size_t 
                 }
                 break;
             case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
-                if (params.top_n_sigma > 0.0f) {
+                if (params.top_n_sigma > 0.0f && !greedy) {
                     return 0;
                 }
                 break;
             case COMMON_SAMPLER_TYPE_TOP_K:
-                return params.top_k > 0 ? params.top_k + n_changed : 0;
+                if (params.top_k > 0) {
+                    if (!greedy) {
+                        return params.top_k + n_changed;
+                    }
+                    n_top_k = params.top_k + n_changed;
+                } else if (!greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (!greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (!greedy || params.typ_p < 1.0f) {
+                    return n_top_k; // can drop the largest logit
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (!greedy || (params.xtc_probability > 0.0f && params.xtc_threshold <= 0.5f)) {
+                    return n_top_k; // can drop the largest logits
+                }
+                break;
             default:
-                return 0;
+                return n_top_k;
         }
     }
 
-    return 0;
+    return greedy ? 1 + n_changed : 0;
 }
 
 struct common_sampler {
