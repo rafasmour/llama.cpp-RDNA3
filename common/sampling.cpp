@@ -1034,12 +1034,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
 
+    // q of the draft by token id, for the residual over the whole candidate array (zero outside q)
+    static thread_local std::vector<float> q_dense;
+    q_dense.resize(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), 0.0f);
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        // leaves the target distribution in the candidate array
+        // leaves the target distribution in the candidate array, the order of the candidates does not matter
         const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 
-        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
         const auto & q     = draft_q[i];
 
         const bool masked = !grammar_first && grammar_should_apply(gsmpl);
@@ -1086,13 +1090,23 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         }
 
         // rejected: tokens outside q's support keep all of p
+        for (const auto & e : q) {
+            if (e.id >= 0 && (size_t) e.id < q_dense.size()) {
+                q_dense[e.id] = e.p;
+            }
+        }
         residual.clear();
         float sum = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const float r = p_of(k) - q_dense[cur_p->data[k].id];
             if (r > 0.0f) {
                 residual.push_back({ cur_p->data[k].id, 0.0f, r });
                 sum += r;
+            }
+        }
+        for (const auto & e : q) {
+            if (e.id >= 0 && (size_t) e.id < q_dense.size()) {
+                q_dense[e.id] = 0.0f;
             }
         }
 
