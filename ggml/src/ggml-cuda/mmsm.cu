@@ -88,11 +88,12 @@ void ggml_cuda_mul_mat_small_m(ggml_backend_cuda_context & ctx, const ggml_tenso
     const int K = src0->ne[0];
     constexpr int T = MMSM_TILE;
 
-    // split K so that there are about two blocks per SM, at least 4 K steps per split
+    // split K so that there are about 16 blocks per SM: each block runs few K steps, the loads of a step are not hidden
+    // (64 x 4608 x 512 on the RX 7900 XT: 171 us with 2 blocks per SM, 104 with 4, 72 with 8, 68 with 16)
     const int nsm      = ggml_cuda_info().devices[ctx.device].nsm;
     const int n_tiles  = ((M + T - 1)/T)*((N + T - 1)/T);
     const int n_steps  = (K + T - 1)/T;
-    const int n_split  = std::max(1, std::min((2*nsm + n_tiles - 1)/n_tiles, n_steps/4));
+    const int n_split  = std::max(1, std::min((16*nsm + n_tiles - 1)/n_tiles, n_steps));
     const int k_split  = ((n_steps + n_split - 1)/n_split)*T;
     const int n_used   = (K + k_split - 1)/k_split;
 
