@@ -8,7 +8,7 @@
 #define GGML_CUDA_SHORT_CONV_MAX_K   8
 #define GGML_CUDA_DEPTH_MIX_MAX_ROWS 16
 
-// the most tokens the fused loop controller handles, larger batches use the matrix multiplications
+// the most tokens the fused loop controller handles with its per-token kernels, larger batches use tiled kernels
 #define GGML_CUDA_LOOP_CTRL_MAX_TOKENS 8
 
 // situ(g, u) = (s1*tanh(s0*g + b0) + b1)*sigmoid(g)*(s3*tanh(s2*u + b2) + b3), with s and b of the four SCALE nodes

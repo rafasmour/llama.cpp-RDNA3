@@ -6,6 +6,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "mmsm.cuh"
 #include "mmsk.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
@@ -1784,7 +1785,9 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     const int64_t T    = cur->ne[1];
     const int64_t rank = wd->ne[1];
 
-    if (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS || !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
+    // above GGML_CUDA_LOOP_CTRL_MAX_TOKENS the down projection is a small-M product with K = 2*ne
+    if ((T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS && (rank > MMSM_MAX_ROWS || 2*ne < 256)) ||
+        !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
         cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) ||
         !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
         return 0;
