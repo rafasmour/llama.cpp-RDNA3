@@ -957,18 +957,13 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     const __nv_fp8_e4m3 xf = *reinterpret_cast<const __nv_fp8_e4m3 *>(&bits);
     return static_cast<float>(xf) / 2;
 #else
-    if (x == 0 || (x == 0x7F && x != 0xFF)) { // Convert NaN to 0.0f
-        return 0.0f;
-    }
-    const int exp = (x >> 3) & 0xF;
-    const int man = x & 0x7;
-    float raw;
-    if (exp == 0) {
-        raw = ldexpf((float) man, -9);
-    } else {
-        raw = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
-    }
-    return static_cast<float>(raw / 2);
+    // Branch free: (exp, man) is the float with the exponent field exp + 119 and the mantissa man << 20,
+    // that is (1 + man/8) * 2^(exp - 8). exp == 0 is the subnormal man * 2^-10.
+    const uint32_t mag = x & 0x7F;
+    const float    nrm = __uint_as_float((mag << 20) + (119u << 23));
+    const float    sub = (float) mag * 0.0009765625f;
+    const float    res = mag >= 8 ? nrm : sub;
+    return x == 0x7F ? 0.0f : res; // Convert NaN to 0.0f
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
 #endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
 }
