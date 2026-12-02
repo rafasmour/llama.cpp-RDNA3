@@ -1111,6 +1111,9 @@ private:
 
     common_speculative_ptr spec;
 
+    // see common_speculative_n_prompt_tail(), -1 = the drafters read the features of every prompt row
+    int32_t n_spec_prompt_tail = -1;
+
     bool add_bos_token = true;
 
     int32_t n_ctx; // total context for all clients / slots
@@ -1517,6 +1520,7 @@ private:
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+                n_spec_prompt_tail = common_speculative_n_prompt_tail(spec.get());
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
                 if (params_base.speculative.has_synth()) {
@@ -4665,6 +4669,25 @@ private:
         return true;
     }
 
+    // whether the rendered rows [off, off + view size) are all text prompt rows before the tail of their prompts,
+    // whose target features the drafters never read
+    bool batch_before_spec_tail(int32_t off) {
+        if (n_spec_prompt_tail < 0) {
+            return false;
+        }
+        for (int32_t i = off; i < off + batch.view.size(); ++i) {
+            const auto & t = batch.tokens[i];
+            if (!t.is_prompt || t.i_embd >= 0) {
+                return false;
+            }
+            const server_slot * slot = get_slot_by_id(t.id_slot);
+            if (slot == nullptr || !slot->task || t.pos[0] + n_spec_prompt_tail >= slot->task->tokens.pos_next()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4698,11 +4721,20 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // the drafters do not read the features of these rows: the target need not extract them
+        const bool spec_skip = spec && batch_before_spec_tail(off);
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            if (spec_skip) {
+                llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (spec_skip) {
+                llama_set_embeddings_layer_inp_skip(ctx_tgt, false);
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4764,7 +4796,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !spec_skip) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);

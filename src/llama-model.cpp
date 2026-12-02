@@ -3744,6 +3744,12 @@ int32_t llama_model_n_head_kv(const llama_model * model) {
     return model->hparams.n_head_kv();
 }
 
+bool llama_model_is_swa_layer(const llama_model * model, int32_t il) {
+    const auto & hparams = model->hparams;
+    return llama_model_n_swa(model) > 0 && hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
+           il >= 0 && il < (int32_t) hparams.n_layer() && hparams.is_swa(il);
+}
+
 int32_t llama_model_n_swa(const llama_model * model) {
     // dsv4 kv-cache has SWA but it cannot be used as a rollback because of
     // other compression ratios, so we return 0 here
