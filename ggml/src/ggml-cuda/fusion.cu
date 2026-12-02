@@ -1703,8 +1703,11 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     const ggml_tensor * cur   = has_norm ? node->src[0] : cc->src[1];
     const ggml_tensor * query = has_rep ? rep->src[0] : mm1->src[1];
 
+    // the result as [Q, ne, T] (scores x states^T) or as [ne, Q, T] (states^T x scores)
+    const bool out_nq = mm2->src[0] == ct && mm2->src[1] == sm;
     if (mm1->src[0] != cc || mm1->src[1] != (has_rep ? rep : query) || sm->src[0] != mm1 || sm->src[1] || sm->src[2] ||
-        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr || mm2->src[0] != sm || mm2->src[1] != ct) {
+        ggml_get_op_params_f32(sm, 1) != 0.0f || tr->src[0] != cc || ct->src[0] != tr ||
+        !(out_nq || (mm2->src[0] == sm && mm2->src[1] == ct))) {
         return 0;
     }
 
@@ -1721,7 +1724,7 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     if (cur->nb[0] != sizeof(float) || cur->ne[1] != 1 || cur->ne[3] != 1 || !ggml_is_contiguous(stack) ||
         stack->ne[0] != ne || stack->ne[2] != T || stack->ne[3] != 1 || B < 1 || B > GGML_CUDA_DEPTH_MIX_MAX_ROWS ||
         !ggml_is_contiguous(query) || query->ne[0] != ne || query->ne[2] != 1 || query->ne[3] != 1 || (!has_rep && T != 1) ||
-        mm2->ne[0] != Q || mm2->ne[1] != ne || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
+        mm2->ne[0] != (out_nq ? ne : Q) || mm2->ne[1] != (out_nq ? Q : ne) || mm2->ne[2] != T || !ggml_is_contiguous(mm2)) {
         return 0;
     }
 
@@ -1731,7 +1734,7 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
-    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2);
+    ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2, out_nq);
     return n - 1;
 }
 

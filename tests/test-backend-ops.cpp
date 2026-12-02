@@ -5097,6 +5097,7 @@ struct test_short_conv : public test_case {
 struct test_depth_mix : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
+    const bool    out_nq; // the result as [n, Q, T]
 
     std::vector<ggml_tensor *> verify;
 
@@ -5109,11 +5110,11 @@ struct test_depth_mix : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n, B, Q, T, shared_norm);
+        return VARS_TO_STR6(n, B, Q, T, shared_norm, out_nq);
     }
 
-    test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm) {}
+    test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, bool out_nq = false)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), out_nq(out_nq) {}
 
     double max_nmse_err() override {
         return 5e-4;
@@ -5139,7 +5140,11 @@ struct test_depth_mix : public test_case {
         ggml_tensor * states  = ggml_concat(ctx, stack, norm, 1);
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
-        ggml_tensor * out     = ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
+        if (out_nq && gf) {
+            ggml_build_forward_expand(gf, scores);
+        }
+        ggml_tensor * out     = out_nq ? ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores) :
+                                         ggml_mul_mat(ctx, scores, ggml_cont(ctx, ggml_transpose(ctx, states)));
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
@@ -12942,6 +12947,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true));
         test_cases.emplace_back(new test_depth_mix(100, 2, 2, T));
+        // the result as [n, Q, T]
+        for (int64_t Q : { 1, 3, 4 }) {
+            test_cases.emplace_back(new test_depth_mix(2304, 9, Q, T, false, true));
+        }
+        test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true, true));
     }
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));

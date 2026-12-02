@@ -163,7 +163,7 @@ void ggml_cuda_op_short_conv(ggml_backend_cuda_context & ctx, const ggml_cuda_sh
 
 // one block per (query, token): the dot products of the B stack rows and of cur with the query, the softmax over the
 // B + 1 rows and the weighted sum; the norm of cur is a scale of its dot product
-template <int block_size>
+template <int block_size, bool out_nq>
 static __global__ void depth_mix_f32(
         const float * stack, const float * cur, const float * query, float * dst, const int n, const int B, const int Q,
         const int64_t stack_s1, const int64_t stack_s2, const int64_t cur_s1, const int64_t query_s1,
@@ -264,12 +264,16 @@ static __global__ void depth_mix_f32(
             }
         }
         o += p_cur*xc[i];
-        dst[((int64_t) t*n + i)*Q + q] = o;
+        if constexpr (out_nq) {
+            dst[((int64_t) t*Q + q)*n + i] = o;
+        } else {
+            dst[((int64_t) t*n + i)*Q + q] = o;
+        }
     }
 }
 
 void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * stack, const ggml_tensor * cur,
-        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst) {
+        bool norm_cur, float eps, const ggml_tensor * query, float scale, ggml_tensor * dst, bool out_nq) {
     const int64_t n = cur->ne[0];
     const int64_t B = stack->ne[1];
     const int64_t T = stack->ne[2];
@@ -277,7 +281,7 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
     GGML_ASSERT(B >= 1 && B <= GGML_CUDA_DEPTH_MIX_MAX_ROWS);
     GGML_ASSERT(stack->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && query->nb[0] == sizeof(float));
-    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
+    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == (out_nq ? n : Q) && dst->ne[1] == (out_nq ? Q : n) && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
     const dim3 grid(Q, T, 1);
@@ -293,10 +297,11 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     };
 
     // few blocks (decode): wide blocks, so that each thread loops over fewer elements of the rows
-    if (Q*T <= ggml_cuda_info().devices[ggml_cuda_get_device()].nsm && n >= 2048) {
-        launch(depth_mix_f32<1024>, 1024);
+    const bool wide = Q*T <= ggml_cuda_info().devices[ggml_cuda_get_device()].nsm && n >= 2048;
+    if (wide) {
+        out_nq ? launch(depth_mix_f32<1024, true>, 1024) : launch(depth_mix_f32<1024, false>, 1024);
     } else {
-        launch(depth_mix_f32<256>, 256);
+        out_nq ? launch(depth_mix_f32<256, true>, 256) : launch(depth_mix_f32<256, false>, 256);
     }
 }
 
