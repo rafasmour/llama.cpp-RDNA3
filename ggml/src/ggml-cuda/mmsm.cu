@@ -83,9 +83,12 @@ bool ggml_cuda_should_use_mmsm(const ggml_tensor * src0, const ggml_tensor * src
 void ggml_cuda_mul_mat_small_m(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(ggml_cuda_should_use_mmsm(src0, src1, dst));
 
-    const int M = src0->ne[1];
-    const int N = src1->ne[1];
-    const int K = src0->ne[0];
+    ggml_cuda_mul_mat_small_m_f32(ctx, (const float *) src0->data, src0->nb[1]/sizeof(float), (const float *) src1->data,
+            src1->nb[1]/sizeof(float), (float *) dst->data, src0->ne[1], src1->ne[1], src0->ne[0]);
+}
+
+void ggml_cuda_mul_mat_small_m_f32(ggml_backend_cuda_context & ctx, const float * x, int64_t sx1, const float * y, int64_t sy1,
+        float * dst, int M, int N, int K) {
     constexpr int T = MMSM_TILE;
 
     // split K so that there are about two blocks per SM, at least 4 K steps per split
@@ -98,18 +101,17 @@ void ggml_cuda_mul_mat_small_m(ggml_backend_cuda_context & ctx, const ggml_tenso
 
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<float> part(ctx.pool());
-    float * out = (float *) dst->data;
+    float * out = dst;
     if (n_used > 1) {
         part.alloc((size_t) n_used*M*N);
         out = part.ptr;
     }
 
     const dim3 grid((M + T - 1)/T, (N + T - 1)/T, n_used);
-    mul_mat_small_m_f32<<<grid, 256, 0, stream>>>((const float *) src0->data, (const float *) src1->data, out, M, N, K,
-            src0->nb[1]/sizeof(float), src1->nb[1]/sizeof(float), k_split);
+    mul_mat_small_m_f32<<<grid, 256, 0, stream>>>(x, y, out, M, N, K, sx1, sy1, k_split);
 
     if (n_used > 1) {
         const int64_t MN = (int64_t) M*N;
-        mul_mat_small_m_reduce_f32<<<(MN + 255)/256, 256, 0, stream>>>(part.ptr, (float *) dst->data, MN, n_used);
+        mul_mat_small_m_reduce_f32<<<(MN + 255)/256, 256, 0, stream>>>(part.ptr, dst, MN, n_used);
     }
 }

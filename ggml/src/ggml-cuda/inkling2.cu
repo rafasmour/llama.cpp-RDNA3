@@ -1,4 +1,5 @@
 #include "inkling2.cuh"
+#include "mmsm.cuh"
 
 // the fused kernels keep the operation order of the unfused graph where it is cheap to do so,
 // __fmul_rn/__fadd_rn stop the compiler from contracting a separate MUL and ADD into one FMA
@@ -364,6 +365,104 @@ static __global__ void loop_ctrl_up_f32(
     }
 }
 
+// prompt batches: x = [rms_norm(cur); rms_norm(msg)] per token, one block per token
+template <int block_size>
+static __global__ void loop_ctrl_norm_f32(
+        const float * cur, const float * msg, float * x, const int n, const int64_t cur_s1, const int64_t msg_s1, const float eps) {
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * xc = cur + t*cur_s1;
+    const float * xm = msg + t*msg_s1;
+
+    float2 ss = make_float2(0.0f, 0.0f);
+    for (int i = tid; i < n; i += block_size) {
+        const float c = xc[i];
+        const float m = xm[i];
+        ss.x += c*c;
+        ss.y += m*m;
+    }
+    __shared__ float2 s_ss[32];
+    ss = block_reduce<block_reduce_method::SUM, block_size>(ss, s_ss);
+
+    const float sc = rsqrtf(ss.x/n + eps);
+    const float sm = rsqrtf(ss.y/n + eps);
+    float * xt = x + (int64_t) t*2*n;
+    for (int i = tid; i < n; i += block_size) {
+        xt[i]     = sc*xc[i];
+        xt[n + i] = sm*xm[i];
+    }
+}
+
+// prompt batches: the gain and forget projections of a tile of 64 channels x 16 tokens, the rank in steps of 32, and the combine
+static __global__ void loop_ctrl_up_tile_f32(
+        const float * cur, const float * msg, const float * gate, const float * wg, const float * wf, float * dst,
+        const int n, const int rank, const int T, const int64_t cur_s1, const int64_t msg_s1, const int64_t gate_s1,
+        const int64_t wg_s1, const int64_t wf_s1, const int64_t dst_s1) {
+    constexpr int TI = 64;
+    constexpr int TT = 16;
+    constexpr int TK = 32;
+    __shared__ float sg[TK][TI + 1];
+    __shared__ float sf[TK][TI + 1];
+    __shared__ float sx[TK][TT + 1];
+
+    const int i0  = blockIdx.x*TI;
+    const int t0  = blockIdx.y*TT;
+    const int tid = threadIdx.x;
+    const int ti  = tid % TI;
+    const int tt  = tid / TI; // tokens tt, tt + 4, tt + 8, tt + 12
+
+    float g[TT/4] = {0.0f};
+    float f[TT/4] = {0.0f};
+
+    for (int k0 = 0; k0 < rank; k0 += TK) {
+#pragma unroll
+        for (int r = 0; r < TI*TK/256; ++r) {
+            const int idx = tid + 256*r;
+            const int ii  = idx / TK;
+            const int kk  = idx % TK;
+            const bool ok = i0 + ii < n && k0 + kk < rank;
+            sg[kk][ii] = ok ? wg[(int64_t) (i0 + ii)*wg_s1 + k0 + kk] : 0.0f;
+            sf[kk][ii] = ok ? wf[(int64_t) (i0 + ii)*wf_s1 + k0 + kk] : 0.0f;
+        }
+#pragma unroll
+        for (int r = 0; r < TT*TK/256; ++r) {
+            const int idx = tid + 256*r;
+            const int jj  = idx / TK;
+            const int kk  = idx % TK;
+            sx[kk][jj] = t0 + jj < T && k0 + kk < rank ? gate[(int64_t) (t0 + jj)*gate_s1 + k0 + kk] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < TK; ++kk) {
+            const float a = sg[kk][ti];
+            const float b = sf[kk][ti];
+#pragma unroll
+            for (int j = 0; j < TT/4; ++j) {
+                const float x = sx[kk][tt + 4*j];
+                g[j] = fmaf(a, x, g[j]);
+                f[j] = fmaf(b, x, f[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int i = i0 + ti;
+    if (i >= n) {
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < TT/4; ++j) {
+        const int t = t0 + tt + 4*j;
+        if (t < T) {
+            const float c = cur[t*cur_s1 + i];
+            const float m = msg[t*msg_s1 + i];
+            const float a = __fsub_rn(c, __fmul_rn(tanhf(f[j]), c));
+            dst[t*dst_s1 + i] = __fadd_rn(a, __fmul_rn(tanhf(g[j]), m));
+        }
+    }
+}
+
 void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor * cur, const ggml_tensor * msg, float eps,
         const ggml_tensor * w_down, const ggml_tensor * w_gain, const ggml_tensor * w_forget, ggml_tensor * gate, ggml_tensor * dst) {
     const int64_t n    = cur->ne[0];
@@ -372,9 +471,29 @@ void ggml_cuda_op_loop_ctrl(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
     GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float) && gate->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
     GGML_ASSERT(w_down->ne[0] == 2*n && w_gain->ne[0] == rank && w_forget->ne[0] == rank && w_gain->ne[1] == n && w_forget->ne[1] == n);
-    GGML_ASSERT(T <= GGML_CUDA_LOOP_CTRL_MAX_TOKENS);
-
     cudaStream_t stream = ctx.stream();
+
+    if (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS) {
+        // prompt batches: the norms, the down projection as a small-M product, and the up projections with the combine
+        ggml_cuda_pool_alloc<float> x(ctx.pool(), 2*n*T);
+        {
+            const int block_size = 256;
+            loop_ctrl_norm_f32<block_size><<<T, block_size, 0, stream>>>((const float *) cur->data, (const float *) msg->data, x.ptr,
+                    (int) n, (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)), eps);
+        }
+        GGML_ASSERT(ggml_is_contiguous(gate));
+        ggml_cuda_mul_mat_small_m_f32(ctx, (const float *) w_down->data, w_down->nb[1]/sizeof(float), x.ptr, 2*n,
+                (float *) gate->data, rank, T, 2*n);
+        {
+            const dim3 grid((n + 63)/64, (T + 15)/16, 1);
+            loop_ctrl_up_tile_f32<<<grid, 256, 0, stream>>>(
+                    (const float *) cur->data, (const float *) msg->data, (const float *) gate->data,
+                    (const float *) w_gain->data, (const float *) w_forget->data, (float *) dst->data, (int) n, (int) rank, (int) T,
+                    (int64_t) (cur->nb[1]/sizeof(float)), (int64_t) (msg->nb[1]/sizeof(float)), (int64_t) (gate->nb[1]/sizeof(float)),
+                    (int64_t) (w_gain->nb[1]/sizeof(float)), (int64_t) (w_forget->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
+        }
+        return;
+    }
 
     {
         const int block_size = 256;
