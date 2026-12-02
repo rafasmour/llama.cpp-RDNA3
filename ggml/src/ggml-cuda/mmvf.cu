@@ -525,6 +525,12 @@ void launch_mul_mat_vec_f_cuda(
         }
     }
 
+    // RDNA3, short rows of a tall matrix: one warp per row and no reduction through shared memory is about twice as fast
+    if (GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[device].cc) && nrows >= 2048 &&
+            (ncols <= 512 || (ncols <= 1024 && ncols_dst == 1))) {
+        block_size_best = warp_size;
+    }
+
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
