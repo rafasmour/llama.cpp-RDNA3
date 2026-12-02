@@ -280,16 +280,24 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
-    const int  block_size = 256;
     const dim3 grid(Q, T, 1);
 
-    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(depth_mix_f32<block_size>, params,
-            (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
-            (int) n, (int) B, (int) Q,
-            (int64_t) (stack->nb[1]/sizeof(float)), (int64_t) (stack->nb[2]/sizeof(float)),
-            (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)),
-            norm_cur, eps, scale);
+    auto launch = [&](auto kernel, int block_size) {
+        const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+        ggml_cuda_kernel_launch(kernel, params,
+                (const float *) stack->data, (const float *) cur->data, (const float *) query->data, (float *) dst->data,
+                (int) n, (int) B, (int) Q,
+                (int64_t) (stack->nb[1]/sizeof(float)), (int64_t) (stack->nb[2]/sizeof(float)),
+                (int64_t) (cur->nb[2]/sizeof(float)), (int64_t) (query->nb[1]/sizeof(float)),
+                norm_cur, eps, scale);
+    };
+
+    // few blocks (decode): wide blocks, so that each thread loops over fewer elements of the rows
+    if (Q*T <= ggml_cuda_info().devices[ggml_cuda_get_device()].nsm && n >= 2048) {
+        launch(depth_mix_f32<1024>, 1024);
+    } else {
+        launch(depth_mix_f32<256>, 256);
+    }
 }
 
 // one block per (rank row, token): the sums of squares of cur and msg and their dot products with the two halves of the row
