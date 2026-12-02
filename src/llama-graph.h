@@ -831,6 +831,11 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // with causal attention the distances are computed in the graph from these positions (F32), see set_input_cell_pos()
+    ggml_tensor * self_cell_pos      = nullptr; // [n_kv,     1, n_stream]
+    ggml_tensor * self_cell_pos_swa  = nullptr; // [n_kv_swa, 1, n_stream]
+    ggml_tensor * self_token_pos     = nullptr; // [1, n_tps, n_stream]
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
