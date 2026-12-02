@@ -5092,6 +5092,33 @@ struct test_short_conv : public test_case {
     }
 };
 
+// the relative-position bias table of Inkling 2: a product with a short shared dimension minus one offset per column
+struct test_mul_mat_sub_col : public test_case {
+    const int64_t k, m, n, t;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SUB_COL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(k, m, n, t);
+    }
+
+    test_mul_mat_sub_col(int64_t k = 16, int64_t m = 1025, int64_t n = 24, int64_t t = 3) : k(k), m(m), n(n), t(t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, t);
+        ggml_tensor * off = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, t);
+        ggml_tensor * out = ggml_sub(ctx, ggml_mul_mat(ctx, a, b), ggml_reshape_3d(ctx, off, 1, n, t));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the depth mix of Inkling 2 as mix() builds it: states = [stack; rms_norm(cur)], softmax of the scores against Q queries,
 // the weighted sum as [Q, n, T]; shared_norm: the norm of cur also has another use, so it is computed before the mix
 struct test_depth_mix : public test_case {
@@ -14567,6 +14594,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 
     // a short shared dimension and many outputs (the relative-position bias table of Inkling 2)
+    for (int64_t t : {1, 5, 64}) {
+        test_cases.emplace_back(new test_mul_mat_sub_col(16, 1025, 24, t));
+    }
+    test_cases.emplace_back(new test_mul_mat_sub_col(8, 300, 17, 2));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 24, 16, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 24, 16, {1, 1}, {7, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 300, 17, 8, {2, 1}, {2, 2}));

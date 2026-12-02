@@ -6,6 +6,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "mmsk.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2085,8 +2086,41 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     return n - 1;
 }
 
+// the relative-position bias of Inkling 2: MUL_MAT with a short shared dimension -> [RESHAPE of the offsets] -> SUB of one offset per column
+static int ggml_cuda_try_fuse_mmsk_sub(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (!ggml_cuda_should_use_mmsk(mm->src[0], mm->src[1], mm) || ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1)) {
+        return 0;
+    }
+    int k = i + 1;
+    if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_RESHAPE && cgraph->nodes[k]->src[0] != mm) {
+        ++k; // the offsets, a view of a tensor outside the group
+    }
+    if (k >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor *       sub = cgraph->nodes[k];
+    const ggml_tensor * off = sub->src[1];
+    if (sub->op != GGML_OP_SUB || sub->src[0] != mm || sub->type != GGML_TYPE_F32 || !ggml_are_same_shape(sub, mm) ||
+        sub->nb[0] != sizeof(float) || sub->nb[1] != mm->nb[1] || sub->nb[2] != mm->nb[2] || sub->nb[3] != mm->nb[3] ||
+        off->type != GGML_TYPE_F32 || off->ne[0] != 1 || off->ne[1] != mm->ne[1] || off->ne[2] != mm->ne[2] || off->ne[3] != mm->ne[3]) {
+        return 0;
+    }
+    const int     idxs[] = { i, k };
+    const ggml_op ops[]  = { GGML_OP_MUL_MAT, GGML_OP_SUB };
+    const int     outs[] = { k };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, outs, 1) ||
+        ggml_cuda_tensors_overlap(sub, mm->src[0]) || ggml_cuda_tensors_overlap(sub, mm->src[1]) || ggml_cuda_tensors_overlap(sub, off)) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_small_k(*cuda_ctx, mm->src[0], mm->src[1], sub, off);
+    return k - i;
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     switch (cgraph->nodes[i]->op) {
+        case GGML_OP_MUL_MAT:
+            return ggml_cuda_try_fuse_mmsk_sub(cuda_ctx, cgraph, i);
         case GGML_OP_CONCAT:
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
                 return n;
