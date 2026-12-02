@@ -831,6 +831,34 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     } else { // not Turing mma or T_B_KQ::I > 8
         if (ncols2 > 1 || mask_h) {
+#ifdef RDNA3
+            // the indexed bias of the elements of this thread: all bins first, then all table values, so the loads overlap
+            // one Q head per block (ncols2 == 1), the columns past the last query read the last query
+            constexpr int n_i00 = nbatch_fa/(np*T_C_KQ::J);
+            float bias_val[bias_indexed ? n_i00 : 1][T_C_KQ::ne];
+            if constexpr (bias_indexed) {
+                int bins[n_i00][T_C_KQ::ne];
+#pragma unroll
+                for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+                    const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
+#pragma unroll
+                    for (int l = 0; l < T_C_KQ::ne; ++l) {
+                        const int i = i0 + T_C_KQ::get_j(l);
+                        const int q = min(jt*ncols1 + ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l)), int(ne01.z) - 1);
+                        bins[i00/(np*T_C_KQ::J)][l] = !oob_check || i < k_VKQ_sup ? bias.bias_idxs[q*bias.n_keys + k_VKQ_0 + i] : -1;
+                    }
+                }
+#pragma unroll
+                for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
+#pragma unroll
+                    for (int l = 0; l < T_C_KQ::ne; ++l) {
+                        const int q   = min(jt*ncols1 + ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l)), int(ne01.z) - 1);
+                        const int bin = bins[i00/(np*T_C_KQ::J)][l];
+                        bias_val[i00/(np*T_C_KQ::J)][l] = bin >= 0 && bin < bias.n_bins ? bias.bias[q*bias.query_stride + bin] : 0.0f;
+                    }
+                }
+            }
+#endif // RDNA3
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -845,9 +873,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
                     const float mask_val = __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
                     if constexpr (bias_indexed) {
-                        // one Q head per block (ncols2 == 1), the columns past the last query read the last query
-                        const int q = min(jt*ncols1 + j, int(ne01.z) - 1);
-                        KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*(!oob_check || i < k_VKQ_sup ? bias.add(mask_val, q, k_VKQ_0 + i) : mask_val);
+                        KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*(mask_val + bias_val[i00/(np*T_C_KQ::J)][l]);
                     } else {
                         KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*mask_val;
                     }
