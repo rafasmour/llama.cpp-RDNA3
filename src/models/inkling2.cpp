@@ -372,6 +372,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Rcur, "Rcur", il);
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_build_forward_expand(gf, sinks); // before the bias table, so the table and the sink subtraction are adjacent for fusion
 
         // the looped cache slots share the table of their physical layer, pad it once
         ggml_tensor *& rel_bias = rel_bias_padded[layer.attn_rel_bias];
