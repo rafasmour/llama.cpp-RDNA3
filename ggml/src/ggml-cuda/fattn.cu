@@ -293,7 +293,8 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
         }
     }
 
-    if (!use_gqa_opt) {
+    // the indexed bias is implemented with one Q head per block
+    if (!use_gqa_opt || ggml_flash_attn_ext_bias_is_indexed(dst)) {
         return 1;
     }
 
@@ -738,7 +739,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // the tile and vec kernels implement the indexed bias, the mma kernel does not
+    // the tile and vec kernels implement the indexed bias, the mma kernel for head size 128 on RDNA3
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
@@ -748,6 +749,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
+        }
+        if (Q->ne[0] == 128 && logit_softcap == 0.0f && !kv_rows && Q->ne[1] > GGML_CUDA_FATTN_MMA_BIAS_MIN_COLS &&
+                amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
         }
         return BEST_FATTN_KERNEL_TILE;
     }

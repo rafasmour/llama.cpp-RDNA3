@@ -16113,6 +16113,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
+    // the mma kernel (RDNA3) for more than 16 queries: one Q head per block, 32 and 64 queries per tile, quantized K/V
+    for (int64_t nb : {17, 24, 33, 130}) {
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1280, nb, 2, 1025, false, true, GGML_TYPE_F16, 0.0f, false, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 65, 1, 33, false, true, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, 65, 2, 33, false, false, GGML_TYPE_Q8_0, 0.0f, true));
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
