@@ -2046,9 +2046,14 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
     }
+    // the past columns are usually read from the cells the state is stored to (the cache is read in place): each thread
+    // reads the past of its channel before it stores the state there, so one thread per sequence may store over it;
+    // with several threads per sequence the past is copied first
+    const bool past_in_place = kw == 1 && past->data == cell->data &&
+        past->nb[1]/sizeof(float) == (size_t) ch_s && past->nb[2]/sizeof(float) == (size_t) seq_s;
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
-            if (src && ggml_cuda_tensors_overlap(t, src)) {
+            if (src && ggml_cuda_tensors_overlap(t, src) && !(t == cell && src == past && past_in_place)) {
                 return 0;
             }
         }
@@ -2074,6 +2079,21 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.state_seq_s  = seq_s;
     args.kw           = kw;
     args.run          = cur_in_place || Ts <= 8 ? Ts : 1;
+
+    // the past of the state stored over it, read by several threads per sequence: a copy
+    ggml_cuda_pool_alloc<float> past_copy(cuda_ctx->pool());
+    if (past_in_place && ggml_cuda_tensors_overlap(cell, past)) {
+        if (Ts <= 64) {
+            args.run = Ts;
+        } else {
+            past_copy.alloc(K1*C*S);
+            CUDA_CHECK(cudaMemcpy2DAsync(past_copy.ptr, K1*C*sizeof(float), past->data, past->nb[2], K1*C*sizeof(float), S,
+                                         cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+            args.past    = past_copy.ptr;
+            args.past_s1 = K1;
+            args.past_s2 = K1*C;
+        }
+    }
     args.C            = C;
     args.K            = K;
     args.Ts           = Ts;
