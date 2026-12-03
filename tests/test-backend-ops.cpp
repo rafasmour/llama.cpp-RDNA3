@@ -9852,7 +9852,11 @@ struct test_rms_norm2 : public test_case {
     test_rms_norm2(int64_t k, int64_t n, bool scale, ggml_type type_mm) : k(k), n(n), scale(scale), type_mm(type_mm) {}
 
     std::string vars() override {
-        return VARS_TO_STR4(k, n, scale, type_mm);
+        std::string s = VARS_TO_STR3(k, n, scale);
+        if (type_mm != GGML_TYPE_COUNT) {
+            s += "," + VAR_TO_STR(type_mm);
+        }
+        return s;
     }
 
     std::string op_desc(ggml_tensor * t) override {
