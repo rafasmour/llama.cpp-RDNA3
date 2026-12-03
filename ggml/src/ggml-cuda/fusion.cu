@@ -2215,6 +2215,78 @@ static bool ggml_cuda_match_dot_sigmoid_gate_add(
     return !overlaps(w, dst) && !overlaps(x, dst);
 }
 
+// rms_norm*w1 + r [*scale] -> rms_norm*w2: two norms in a row (post-norm blocks: Gemma 4, LFM3), one launch for both.
+// The residual (add or scale) and the second product are the outputs.
+static int ggml_cuda_try_fuse_rms_norm2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_RMS_NORM2") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    ggml_tensor ** n = cgraph->nodes + i;
+    int n1 = 0;
+    if (i + 5 < cgraph->n_nodes && n[0]->op == GGML_OP_RMS_NORM && n[1]->op == GGML_OP_MUL && n[2]->op == GGML_OP_ADD &&
+            n[3]->op == GGML_OP_MUL && n[4]->op == GGML_OP_RMS_NORM && n[5]->op == GGML_OP_MUL && n[4]->src[0] == n[3] &&
+            (n[3]->src[0] == n[2] || n[3]->src[1] == n[2])) {
+        n1 = 4;
+    } else if (i + 4 < cgraph->n_nodes && n[0]->op == GGML_OP_RMS_NORM && n[1]->op == GGML_OP_MUL && n[2]->op == GGML_OP_ADD &&
+            n[3]->op == GGML_OP_RMS_NORM && n[4]->op == GGML_OP_MUL && n[3]->src[0] == n[2]) {
+        n1 = 3;
+    }
+    if (n1 == 0) {
+        return 0;
+    }
+    ggml_tensor * norm1 = n[0];
+    ggml_tensor * mul1  = n[1];
+    ggml_tensor * add   = n[2];
+    ggml_tensor * scale = n1 == 4 ? n[3] : nullptr;
+    ggml_tensor * norm2 = n[n1];
+    ggml_tensor * mul2  = n[n1 + 1];
+    if ((mul1->src[0] != norm1 && mul1->src[1] != norm1) || (add->src[0] != mul1 && add->src[1] != mul1) ||
+            (mul2->src[0] != norm2 && mul2->src[1] != norm2)) {
+        return 0;
+    }
+    const ggml_op ops3[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const ggml_op ops4[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int outputs[] = { i + n1 - 1, i + n1 + 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, n1 + 2, n1 == 4 ? ops4 : ops3, outputs, 2)) {
+        return 0;
+    }
+    // A thread writes only values of the row it has read, after the reads (block barriers in between), so an output may take
+    // the exact place of x or r (in-place add), but not overlap them otherwise.
+    {
+        const ggml_tensor * x  = norm1->src[0];
+        const ggml_tensor * r  = add->src[0] == mul1 ? add->src[1] : add->src[0];
+        const ggml_tensor * w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+        const ggml_tensor * w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+        const ggml_tensor * y  = scale ? scale : add;
+        auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
+            const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+            return a0 < b1 && b0 < a1;
+        };
+        auto exact = [](const ggml_tensor * a, const ggml_tensor * b) {
+            return a->data == b->data && ggml_nbytes(a) == ggml_nbytes(b) && a->nb[1] == b->nb[1];
+        };
+        for (const ggml_tensor * out : { y, (const ggml_tensor *) mul2 }) {
+            for (const ggml_tensor * in : { x, r }) {
+                if (overlap(out, in) && !exact(out, in)) {
+                    return 0;
+                }
+            }
+            if (overlap(out, w1) || overlap(out, w2)) {
+                return 0;
+            }
+        }
+        if (overlap(y, mul2)) {
+            return 0;
+        }
+    }
+    if (!ggml_cuda_op_rms_norm2(*cuda_ctx, norm1, mul1, add, scale, norm2, mul2, ggml_cuda_q8_1_consumer(cuda_ctx, cgraph, i + n1 + 1, true, true))) {
+        return 0;
+    }
+    return n1 + 1;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2867,6 +2939,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr);
         return 2;
+    }
+
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_rms_norm2(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_RMS_NORM && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL }, {})) {

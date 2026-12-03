@@ -9842,6 +9842,55 @@ struct test_rms_norm_mul_add_scale : public test_case {
     }
 };
 
+// rms_norm*w1 + r [*s] -> rms_norm*w2: two norms in a row, both results are read later
+struct test_rms_norm2 : public test_case {
+    const int64_t k;
+    const int64_t n;
+    const bool scale;
+    const ggml_type type_mm; // GGML_TYPE_COUNT: no mat-mul reads the results
+
+    test_rms_norm2(int64_t k, int64_t n, bool scale, ggml_type type_mm) : k(k), n(n), scale(scale), type_mm(type_mm) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(k, n, scale, type_mm);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM2";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return type_mm == GGML_TYPE_COUNT ? 1e-7 : 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+        ggml_tensor * y = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w1), r);
+        if (scale) {
+            y = ggml_mul(ctx, y, s);
+        }
+        ggml_tensor * z = ggml_mul(ctx, ggml_rms_norm(ctx, y, 1e-6f), w2);
+
+        ggml_tensor * out;
+        if (type_mm == GGML_TYPE_COUNT) {
+            out = ggml_add(ctx, y, z);
+        } else {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type_mm, k, 96);
+            out = ggml_add(ctx, ggml_mul_mat(ctx, a, z), ggml_mul_mat(ctx, a, y));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_mat : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -14594,6 +14643,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t k : {30, 64, 256, 1024, 5376, 20000}) {
         for (int64_t n : {1, 5}) {
             test_cases.emplace_back(new test_rms_norm_mul_add_scale(k, n));
+        }
+    }
+
+    // two norms in a row (post-norm blocks), every block size of the fused kernel and the rows that it does not take
+    for (int64_t k : {30, 64, 256, 512, 1024, 2048, 2560, 4096, 5376, 20000}) {
+        for (int64_t n : {1, 4, 7, 32}) {
+            for (bool sc : { false, true }) {
+                test_cases.emplace_back(new test_rms_norm2(k, n, sc, GGML_TYPE_COUNT));
+                if (k % 32 == 0) {
+                    test_cases.emplace_back(new test_rms_norm2(k, n, sc, GGML_TYPE_Q8_0));
+                }
+            }
         }
     }
 
