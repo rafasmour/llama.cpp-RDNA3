@@ -9842,6 +9842,145 @@ struct test_rms_norm_mul_add_scale : public test_case {
     }
 };
 
+// V of Gemma 4: RMS norm without weight of each head, stored in the cache (RMS_NORM, VIEW, SET_ROWS). Backends may fuse it.
+struct test_rms_norm_set_rows : public test_case {
+    const ggml_type type_dst;
+    const ggml_type type_idx;
+    const int64_t head_dim;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    const int64_t n_cache;
+
+    test_rms_norm_set_rows(ggml_type type_dst, ggml_type type_idx, int64_t head_dim, int64_t n_head, int64_t n_tokens, int64_t n_cache)
+        : type_dst(type_dst), type_idx(type_idx), head_dim(head_dim), n_head(n_head), n_tokens(n_tokens), n_cache(n_cache) {}
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_dst, type_idx, head_dim, n_head, n_tokens, n_cache);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_SET_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_dst, head_dim*n_head, n_cache);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, type_idx, n_tokens);
+        ggml_set_name(idxs, "idxs");
+
+        // the input of the norm is made by an op, as V is
+        x = ggml_scale(ctx, x, 1.5f);
+        ggml_tensor * v = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * rows = ggml_view_2d(ctx, v, head_dim*n_head, n_tokens, v->nb[2], 0);
+
+        ggml_tensor * out = ggml_set_rows(ctx, cache, rows, idxs);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                init_set_rows_row_ids(t, n_cache);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// Rows of K or V rotated with a Hadamard matrix and stored in a quantized cache, as build_attn does for a rotated cache:
+// MUL_MAT (Hadamard hint), RESHAPE, VIEW, SET_ROWS. Backends may run the chain as one kernel.
+struct test_fwht_set_rows : public test_case {
+    const ggml_type type_dst;
+    const ggml_type type_idx;
+    const int64_t n_rot;
+    const int64_t head_dim;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    const int64_t n_cache;
+
+    const bool norm; // RMS norm without weight before the rotation, as the V of Gemma 4
+
+    test_fwht_set_rows(ggml_type type_dst, ggml_type type_idx, int64_t n_rot, int64_t head_dim, int64_t n_head, int64_t n_tokens, int64_t n_cache,
+            bool norm = false)
+        : type_dst(type_dst), type_idx(type_idx), n_rot(n_rot), head_dim(head_dim), n_head(n_head), n_tokens(n_tokens), n_cache(n_cache), norm(norm) {}
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_dst, type_idx, n_rot, head_dim, n_head, n_tokens, n_cache, norm);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FWHT_SET_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // the reference multiplies by the matrix, the backend may use the fast transform: a value rarely rounds the other way
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot, n_rot);
+        ggml_set_name(rot, "rot");
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_dst, head_dim*n_head, n_cache);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx, type_idx, n_tokens);
+        ggml_set_name(idxs, "idxs");
+
+        // the input of the rotation is made by an op, as K and V are
+        x = ggml_scale(ctx, x, 1.5f);
+        if (norm) {
+            x = ggml_rms_norm(ctx, x, 1e-6f);
+        }
+
+        ggml_tensor * r = ggml_reshape_2d(ctx, x, n_rot, ggml_nelements(x)/n_rot);
+        r = ggml_mul_mat(ctx, rot, r);
+        ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+        r = ggml_reshape_4d(ctx, r, head_dim, n_head, n_tokens, 1);
+        ggml_tensor * rows = ggml_view_2d(ctx, r, head_dim*n_head, n_tokens, r->nb[2], 0);
+
+        ggml_tensor * out = ggml_set_rows(ctx, cache, rows, idxs);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "rot") == 0) {
+                const int64_t n = t->ne[0];
+                std::vector<float> data(n*n);
+                const float scale = 1.0f/sqrtf((float) n);
+                for (int64_t r = 0; r < n; r++) {
+                    for (int64_t i = 0; i < n; i++) {
+                        data[r*n + i] = __builtin_popcountll((uint64_t) (r & i)) % 2 == 0 ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                init_set_rows_row_ids(t, n_cache);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_rms_norm_mul_mat : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -14595,6 +14734,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : {1, 5}) {
             test_cases.emplace_back(new test_rms_norm_mul_add_scale(k, n));
         }
+    }
+
+    // V of Gemma 4 normed and stored: 256 and 512 heads, the 128 of other models, one or more tokens
+    for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        for (int64_t n_tokens : { 1, 4, 64 }) {
+            test_cases.emplace_back(new test_rms_norm_set_rows(t, GGML_TYPE_I64, 256, 2, n_tokens, 96));
+            test_cases.emplace_back(new test_rms_norm_set_rows(t, GGML_TYPE_I64, 512, 2, n_tokens, 96));
+            test_cases.emplace_back(new test_rms_norm_set_rows(t, GGML_TYPE_I64, 128, 8, n_tokens, 96));
+        }
+    }
+    test_cases.emplace_back(new test_rms_norm_set_rows(GGML_TYPE_F16, GGML_TYPE_I32, 256, 4, 3, 16));
+    test_cases.emplace_back(new test_rms_norm_set_rows(GGML_TYPE_F16, GGML_TYPE_I64, 4096, 1, 2, 16));
+
+    // K / V rows of a rotated quantized cache: Gemma 4 (256 and 512 heads, V in rows of 64), Qwen 3.x, Inkling (128)
+    for (ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (int64_t n_tokens : { 1, 4, 7, 64 }) {
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64, 256, 256, 4, n_tokens, 96));
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64, 512, 512, 2, n_tokens, 96));
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64,  64, 256, 4, n_tokens, 96));
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64, 128, 128, 8, n_tokens, 96));
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64,  64, 128, 8, n_tokens, 96));
+        }
+        test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I32, 256, 256, 2, 3, 16));
+        for (int64_t n_tokens : { 1, 7, 64 }) {
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64, 64, 256, 4, n_tokens, 96, true));
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64, 64, 512, 2, n_tokens, 96, true));
+            test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I64, 64, 128, 8, n_tokens, 96, true));
+        }
+        test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I32, 64, 256, 2, 3, 16, true));
     }
 
     // norm of a layer input followed by quantized mat-vecs: row lengths with and without padding of the q8_1 copy,
