@@ -440,7 +440,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
     return inp_tokens;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
+ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_out_ids) {
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
     ggml_tensor * inpL = model.dspark_mask_embd
@@ -548,7 +548,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         inpL = cur;
     }
 
-    ggml_tensor * cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
+    ggml_tensor * cur = inpL;
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
+    cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
 
     res->t_embd = cur;
@@ -606,8 +611,11 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) 
         return;
     }
 
-    ggml_tensor * inp_tokens = build_inp_tokens();
-    ggml_tensor * cur        = build_layers(inp_tokens);
+    // the drafted rows only: the anchor of a noise block is not an output (see common/speculative.cpp), and the reserve
+    // graph has n_outputs_max rows. A batch without outputs (e.g. the seq_rm probe at load) keeps all rows.
+    ggml_tensor * inp_tokens  = build_inp_tokens();
+    ggml_tensor * inp_out_ids = n_outputs > 0 && n_outputs < n_tokens ? build_inp_out_ids() : nullptr;
+    ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
 
     build_logits(cur);
 }

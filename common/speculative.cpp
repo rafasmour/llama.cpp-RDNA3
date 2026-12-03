@@ -1341,8 +1341,9 @@ public:
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
+            // the drafts are read at positions 1..n_block_tokens-1, the anchor needs no logits
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, i > 0);
             }
         }
 
