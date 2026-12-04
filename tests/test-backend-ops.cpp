@@ -17147,6 +17147,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // iq-mmvq-latency: software-pipelined 1-column mat-vec of the IQ types on RDNA3. K of 1..21 blocks gives every trip
+    // count and tail of the double-buffered kbx loop (a single trip, a tail trip with idle threads, an exact multiple),
+    // plain, with expert ids and with the fused gate (up/gate GLU).
+    for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS}) {
+        for (int nb : {1, 2, 3, 4, 5, 7, 8, 13, 21}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 192, 1, 256*nb, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, false, 192, 1, 256*nb));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 16, 4, false, 192, 1, 256*5, 3));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 16, 4, false, 192, 1, 256*21, 3));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
