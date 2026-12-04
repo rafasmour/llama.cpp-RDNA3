@@ -9876,6 +9876,135 @@ struct test_rms_norm_mul_add_scale : public test_case {
     }
 };
 
+// rms_norm*w1 + r [*s] -> rms_norm*w2: two norms in a row, both results are read later
+struct test_rms_norm2 : public test_case {
+    const int64_t k;
+    const int64_t n;
+    const bool scale;
+    const ggml_type type_mm; // GGML_TYPE_COUNT: no mat-mul reads the results
+    const int w_bc;          // 1 / 2: w1 / w2 has the shape [w_ne0, k/w_ne0] and is broadcast over the rows (n % (k/w_ne0) == 0)
+    const int64_t w_ne0;
+    const bool x_view;       // x is a view of the first k values of longer rows
+    const int64_t n2;        // rows are [k, n, n2]
+
+    test_rms_norm2(int64_t k, int64_t n, bool scale, ggml_type type_mm, int w_bc = 0, int64_t w_ne0 = 1, bool x_view = false, int64_t n2 = 1)
+        : k(k), n(n), scale(scale), type_mm(type_mm), w_bc(w_bc), w_ne0(w_ne0), x_view(x_view), n2(n2) {}
+
+    std::string vars() override {
+        std::string s = VARS_TO_STR3(k, n, scale);
+        if (type_mm != GGML_TYPE_COUNT) {
+            s += "," + VAR_TO_STR(type_mm);
+        }
+        if (w_bc != 0) {
+            s += "," + VARS_TO_STR2(w_bc, w_ne0);
+        }
+        if (x_view) {
+            s += "," + VAR_TO_STR(x_view);
+        }
+        if (n2 != 1) {
+            s += "," + VAR_TO_STR(n2);
+        }
+        return s;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM2";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return type_mm == GGML_TYPE_COUNT ? 1e-7 : 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x;
+        if (x_view) {
+            ggml_tensor * xl = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k + 4, n, n2);
+            x = ggml_view_3d(ctx, xl, k, n, n2, xl->nb[1], xl->nb[2], 0);
+        } else {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, n2);
+        }
+        ggml_tensor * r  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, n2);
+        ggml_tensor * w1 = w_bc == 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_ne0, k/w_ne0) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * w2 = w_bc == 2 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_ne0, k/w_ne0) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+        ggml_tensor * y = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w1), r);
+        if (scale) {
+            y = ggml_mul(ctx, y, s);
+        }
+        ggml_tensor * z = ggml_mul(ctx, ggml_rms_norm(ctx, y, 1e-6f), w2);
+
+        ggml_tensor * out;
+        if (type_mm == GGML_TYPE_COUNT) {
+            out = ggml_add(ctx, y, z);
+        } else {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, type_mm, k, 96);
+            out = ggml_add(ctx, ggml_mul_mat(ctx, a, z), ggml_mul_mat(ctx, a, y));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// RMS_NORM2: shapes at the edges of the block sizes, under the name RMS_NORM2_EDGE
+struct test_rms_norm2_edge : public test_rms_norm2 {
+    using test_rms_norm2::test_rms_norm2;
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM2_EDGE";
+    }
+};
+
+// RMS_NORM2: an operand of the chain is itself a node of the chain, which the fused kernel
+// does not write. mode 0: r = mul1, 1: r = norm1, 2: w1 = norm1 (n = 1), 3: w2 = norm2 (n = 1), 4: w2 = mul1 (n = 1)
+struct test_rms_norm2_alias : public test_case {
+    const int64_t k;
+    const int64_t n;
+    const bool scale;
+    const int mode;
+
+    test_rms_norm2_alias(int64_t k, int64_t n, bool scale, int mode) : k(k), n(n), scale(scale), mode(mode) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(k, n, scale, mode);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM2_ALIAS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-7;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+        ggml_tensor * norm1 = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * mul1  = ggml_mul(ctx, norm1, mode == 2 ? norm1 : w1);
+        ggml_tensor * y     = ggml_add(ctx, mul1, mode == 0 ? mul1 : mode == 1 ? norm1 : r);
+        if (scale) {
+            y = ggml_mul(ctx, y, s);
+        }
+        ggml_tensor * norm2 = ggml_rms_norm(ctx, y, 1e-6f);
+        ggml_tensor * z     = ggml_mul(ctx, norm2, mode == 3 ? norm2 : mode == 4 ? mul1 : w2);
+
+        ggml_tensor * out = ggml_add(ctx, y, z);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_mat : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -14650,6 +14779,55 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t k : {30, 64, 256, 1024, 5376, 20000}) {
         for (int64_t n : {1, 5}) {
             test_cases.emplace_back(new test_rms_norm_mul_add_scale(k, n));
+        }
+    }
+
+    // two norms in a row (post-norm blocks), every block size of the fused kernel and the rows that it does not take
+    for (int64_t k : {30, 64, 256, 512, 1024, 2048, 2560, 4096, 5376, 20000}) {
+        for (int64_t n : {1, 4, 7, 32}) {
+            for (bool sc : { false, true }) {
+                test_cases.emplace_back(new test_rms_norm2(k, n, sc, GGML_TYPE_COUNT));
+                if (k % 32 == 0) {
+                    test_cases.emplace_back(new test_rms_norm2(k, n, sc, GGML_TYPE_Q8_0));
+                }
+            }
+        }
+    }
+    // norm weights of k values broadcast over the rows (not fused), x a view of longer rows, rows in channels
+    for (bool sc : { false, true }) {
+        for (int64_t k : {32, 64, 256}) {
+            for (int w_bc : {1, 2}) {
+                test_cases.emplace_back(new test_rms_norm2(k, 2*k, sc, GGML_TYPE_COUNT, w_bc, 1));
+                test_cases.emplace_back(new test_rms_norm2(k, 2*k, sc, GGML_TYPE_COUNT, w_bc, 4));
+            }
+        }
+        for (int64_t k : {64, 2560, 5376}) {
+            test_cases.emplace_back(new test_rms_norm2(k, 7, sc, GGML_TYPE_COUNT, 0, 1, true));
+            test_cases.emplace_back(new test_rms_norm2(k, 4, sc, GGML_TYPE_Q8_0,  0, 1, true));
+            test_cases.emplace_back(new test_rms_norm2(k, 3, sc, GGML_TYPE_COUNT, 0, 1, false, 2));
+            test_cases.emplace_back(new test_rms_norm2(k, 2, sc, GGML_TYPE_Q8_0,  0, 1, false, 3));
+        }
+    }
+
+    // RMS_NORM2 at the edges of the block sizes, and chains where an inner node is also an operand (must not be fused)
+    for (bool sc : { false, true }) {
+        for (int64_t k : {4, 132, 1028, 4100, 16384, 16388}) {
+            for (int64_t n : {1, 5}) {
+                test_cases.emplace_back(new test_rms_norm2_edge(k, n, sc, GGML_TYPE_COUNT));
+            }
+        }
+        test_cases.emplace_back(new test_rms_norm2_edge(16384, 3, sc, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_rms_norm2_edge(2560, 512, sc, GGML_TYPE_COUNT));
+        test_cases.emplace_back(new test_rms_norm2_edge(5376, 8, sc, GGML_TYPE_Q4_0));
+        for (int mode : {0, 1}) {
+            for (int64_t k : {256, 2560}) {
+                test_cases.emplace_back(new test_rms_norm2_alias(k, 4, sc, mode));
+            }
+        }
+        for (int mode : {2, 3, 4}) {
+            for (int64_t k : {256, 2560}) {
+                test_cases.emplace_back(new test_rms_norm2_alias(k, 1, sc, mode));
+            }
         }
     }
 
