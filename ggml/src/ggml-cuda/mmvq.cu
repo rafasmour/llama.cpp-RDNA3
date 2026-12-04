@@ -697,7 +697,8 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
-static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+// q6k_lanes: RDNA3 Q6_K ncols_dst == 1 variant with one warp per row and 4 rows per block, see mmvq_q6k_lanes_shape
+static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false, bool q6k_lanes = false) {
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
@@ -760,7 +761,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
         // RDNA3 (RX 7900 XT): rows shorter than one loop trip of the block (small_k) and the IQ types want a single warp.
-        if (ncols_dst == 1 && !small_k) {
+        if (ncols_dst == 1 && !small_k && !(q6k_lanes && type == GGML_TYPE_Q6_K)) {
             switch (type) {
                 case GGML_TYPE_Q4_0:
                 case GGML_TYPE_Q4_1:
@@ -864,7 +865,7 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
     }
 }
 
-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1, bool q6k_lanes = false) {
     if (table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2 || table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4) {
         return ncols_dst >= 4 ? 2 : 1;
     }
@@ -892,6 +893,10 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             default:
                 return 1;
         }
+    }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
+        // One warp covers each Q6_K row on its own, four rows per block share the q8_1 loads and keep four weight loads in flight.
+        return q6k_lanes && type == GGML_TYPE_Q6_K && ncols_dst == 1 ? 4 : 1;
     }
     if (table_id == MMVQ_PARAMETERS_ORIN) {
         switch (ncols_dst) {
@@ -940,8 +945,9 @@ static constexpr __host__ __device__ bool mmvq_mixed_shared_expert(const ggml_ty
 // type_shared: type of the shared expert if it differs from type, see mmvq_mixed_shared_expert
 // iq_pipe: software-pipelined kbx loop of the IQ types on RDNA3, see mmvq_iq_pipe
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false,
-    ggml_type type_shared = GGML_TYPE_COUNT, mmvq_parameter_table_id alt_table_id = MMVQ_PARAMETERS_GENERIC, bool iq_pipe = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+    ggml_type type_shared = GGML_TYPE_COUNT, mmvq_parameter_table_id alt_table_id = MMVQ_PARAMETERS_GENERIC, bool iq_pipe = false,
+    bool q6k_lanes = false>
+__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters, q6k_lanes)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -958,8 +964,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr mmvq_parameter_table_id table_id = mmvq_effective_table_id(get_device_table_id(), alt_table_id);
     constexpr int vdr = get_vdr_mmvq(type, ncols_dst, table_id);
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters, q6k_lanes);
+    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, q6k_lanes);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type, vdr);
@@ -1444,19 +1450,41 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// Opt-in (GGML_CUDA_MMVQ_Q6K_LANES=1): the row reduction order of the affected Q6_K shapes changes.
+static bool mmvq_q6k_lanes_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_MMVQ_Q6K_LANES");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// Q6_K shapes for the variant. Rows of 9 to 11 superblocks (K = 2304, 2560, 2816) take three trips of the 4 warp block with
+// the last one part idle, one warp per row walks them with every lane busy. Rows of 1 to 2 superblocks (K <= 512) already
+// run one warp per row through small_k, the variant adds three more rows per block (fewer blocks, more loads in flight).
+// A superblock is covered by exactly one warp (qi == 32).
+static bool mmvq_q6k_lanes_shape(const int blocks_per_row, const int nrows) {
+    if (nrows % 4 != 0) {
+        return false; // the variant reads 4 rows per block without a row bound
+    }
+    return blocks_per_row <= 2 || (blocks_per_row >= 9 && blocks_per_row <= 11);
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
-    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false,
+        const bool q6k_lanes = false) {
+    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters, q6k_lanes);
+    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps, q6k_lanes);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(warp_size, nwarps, 1);
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, mmvq_parameter_table_id alt_table_id = MMVQ_PARAMETERS_GENERIC>
+template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, mmvq_parameter_table_id alt_table_id = MMVQ_PARAMETERS_GENERIC,
+    bool q6k_lanes = false>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1467,14 +1495,14 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t ids_stride, cudaStream_t stream, const bool iq_pipe = false) {
 
     // the software-pipelined kernel only exists for the IQ types, 1 column, no small_k (see mmvq_iq_pipe)
-    constexpr bool c_pipe_type = c_ncols_dst == 1 && !small_k && !halve_iters && mmvq_iq_pipe<type>::eligible;
+    constexpr bool c_pipe_type = c_ncols_dst == 1 && !small_k && !halve_iters && !q6k_lanes && mmvq_iq_pipe<type>::eligible;
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.unary_op != GGML_UNARY_OP_COUNT;
     if (has_fusion) {
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
 #ifdef GGML_USE_HIP
-        if constexpr (c_ncols_dst == 1 && !small_k && !halve_iters && mmvq_mixed_shared_expert(type)) {
+        if constexpr (c_ncols_dst == 1 && !small_k && !halve_iters && !q6k_lanes && mmvq_mixed_shared_expert(type)) {
             if (fusion.shared_up != nullptr && fusion.shared_type == GGML_TYPE_Q8_0) {
                 if constexpr (c_pipe_type) {
                     if (iq_pipe) {
@@ -1503,7 +1531,7 @@ static void mul_mat_vec_q_switch_fusion(
                 return;
             }
         }
-        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, GGML_TYPE_COUNT, alt_table_id>, launch_params,
+        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, GGML_TYPE_COUNT, alt_table_id, false, q6k_lanes>, launch_params,
              vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
              sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1520,7 +1548,7 @@ static void mul_mat_vec_q_switch_fusion(
             return;
         }
     }
-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, GGML_TYPE_COUNT, alt_table_id>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, GGML_TYPE_COUNT, alt_table_id, false, q6k_lanes>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1703,8 +1731,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
             const bool use_iq_pipe = table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_iq_pipe_enabled<type>();
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
-            const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
+            const auto launch = [&](auto small_k_tag, auto halve_iters_tag, auto q6k_lanes_tag) {
                 constexpr bool c_small_k = decltype(small_k_tag)::value;
+                // Only Q6_K has the variant, other types would compile an identical kernel.
+                constexpr bool c_q6k_lanes = decltype(q6k_lanes_tag)::value && type == GGML_TYPE_Q6_K;
                 // Types the table does not promote would compile a second, identical kernel.
                 constexpr bool c_promoted =
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
@@ -1713,20 +1743,23 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
-                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
-                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
+                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters, c_q6k_lanes);
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters, MMVQ_PARAMETERS_GENERIC, c_q6k_lanes>(
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream, use_iq_pipe);
             };
 
-            if (should_use_small_k(c_ncols_dst)) {
-                launch(std::true_type{},  std::false_type{});
+            if (type == GGML_TYPE_Q6_K && table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_q6k_lanes_enabled() &&
+                    mmvq_q6k_lanes_shape(blocks_per_row_x, nrows_x)) {
+                launch(std::false_type{}, std::false_type{}, std::true_type{});
+            } else if (should_use_small_k(c_ncols_dst)) {
+                launch(std::true_type{},  std::false_type{}, std::false_type{});
             } else if (should_halve_iters()) {
-                launch(std::false_type{}, std::true_type{});
+                launch(std::false_type{}, std::true_type{},  std::false_type{});
             } else {
-                launch(std::false_type{}, std::false_type{});
+                launch(std::false_type{}, std::false_type{}, std::false_type{});
             }
         } break;
         case 2: {
