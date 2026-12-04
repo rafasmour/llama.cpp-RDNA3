@@ -131,6 +131,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);
@@ -142,6 +143,31 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     if (!mask || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] ||
         mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f) {
         return false;
+    }
+
+    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+        // Opt-in, tile kernel with one index list per query: decode and verification batches (D256, GQA, F16 K/V or the
+        // quantized K/V that the tile kernel reads directly). Larger batches use the WMMA kernel, see the mma predicate.
+        // D512 is not enabled: its sparse tile kernels spill (~1.2 kB scratch per thread).
+        const ggml_cuda_fattn_sparse_rdna3_config & config = ggml_cuda_fattn_sparse_rdna3_get_config();
+        if (!config.enabled || DKQ != 256 || DV != 256 || Q->ne[1] > FATTN_TILE_DIRECT_KV_MAX_NE1 ||
+                n_kv % FATTN_KQ_STRIDE != 0) {
+            return false;
+        }
+
+        const int gqa_ratio = Q->ne[2] / K->ne[2];
+        if (gqa_ratio % 2 != 0) {
+            return false;
+        }
+
+        if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+            if (!ggml_cuda_fattn_tile_direct_kv(cc, dst)) {
+                return false;
+            }
+        }
+
+        // Sparse compaction is not beneficial when the selected positions exceed 1/max_frac of the KV cache.
+        return n_kv >= config.min_kv && n_kv_max <= n_kv/config.max_frac;
     }
 
     if (GGML_CUDA_CC_IS_GCN(cc)) {
@@ -213,6 +239,21 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     }
 
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+
+#ifdef GGML_USE_HIP
+    // RDNA3 (opt-in): only the 8x8 tile of D256 GQA8 is compiled for WMMA, (1, 8) has too few columns (NO_DEVICE_CODE).
+    // The gather unions the visible columns of the 8 queries of a tile, the list is capped at 8*n_kv_max cells.
+    if (GGML_CUDA_CC_IS_RDNA3_0(cc) && amd_wmma_available(cc)) {
+        const ggml_cuda_fattn_sparse_rdna3_config & config = ggml_cuda_fattn_sparse_rdna3_get_config();
+        if (!config.enabled || ncols1*ncols2 < 16 ||
+                !ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), ncols1, ncols2)) {
+            return false;
+        }
+        return dst->src[5] == nullptr && mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+            mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
+            K->ne[1] >= std::max<int64_t>(config.min_kv, 2LL*n_kv_max) && n_kv_max <= K->ne[1]/config.max_frac;
+    }
+#endif // GGML_USE_HIP
 
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
@@ -871,6 +912,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     if (gqa_opt_applies && ggml_cuda_fattn_tile_direct_kv(cc, dst)) {
         return BEST_FATTN_KERNEL_TILE;
     }
+
+#ifdef GGML_USE_HIP
+    // RDNA3 sparse decode/verification (opt-in): one index list per query, tile kernel, K/V read through the list.
+    if (gqa_opt_applies && GGML_CUDA_CC_IS_RDNA3_0(cc) && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0])) {
+        return tile_kernel;
+    }
+#endif // GGML_USE_HIP
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&

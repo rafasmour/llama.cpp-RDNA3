@@ -2345,6 +2345,11 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 constexpr bool use_sparse_kernel = true;
                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V>;
                 use_sparse = true;
+#ifdef GGML_USE_HIP
+                if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+                    ggml_cuda_fattn_sparse_rdna3_log_once(GGML_CUDA_FATTN_SPARSE_RDNA3_WMMA_8x8, dst);
+                }
+#endif // GGML_USE_HIP
 
                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
                 if (!shared_memory_limit_raised[id]) {

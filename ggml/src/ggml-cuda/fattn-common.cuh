@@ -703,6 +703,60 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
     }
 }
 
+// RDNA3 sparse flash attention (mask -> index list compaction, K/V read through the list), opt-in.
+//   GGML_CUDA_FA_SPARSE_RDNA3=1      enable (default 0, the result differs from the dense kernels by the accumulation order only)
+//   GGML_CUDA_FA_SPARSE_MIN_KV=<n>   minimum number of K/V cells (default 8192)
+//   GGML_CUDA_FA_SPARSE_MAX_FRAC=<d> require n_kv_max <= n_kv/d (default 4)
+#ifdef GGML_USE_HIP
+struct ggml_cuda_fattn_sparse_rdna3_config {
+    bool    enabled;
+    int64_t min_kv;
+    int64_t max_frac;
+};
+
+static inline const ggml_cuda_fattn_sparse_rdna3_config & ggml_cuda_fattn_sparse_rdna3_get_config() {
+    static const ggml_cuda_fattn_sparse_rdna3_config config = [] {
+        ggml_cuda_fattn_sparse_rdna3_config c = {false, 8192, 4};
+        const char * env_on   = getenv("GGML_CUDA_FA_SPARSE_RDNA3");
+        const char * env_kv   = getenv("GGML_CUDA_FA_SPARSE_MIN_KV");
+        const char * env_frac = getenv("GGML_CUDA_FA_SPARSE_MAX_FRAC");
+        c.enabled = env_on != nullptr && atoi(env_on) != 0;
+        if (env_kv != nullptr && atoll(env_kv) >= 0) {
+            c.min_kv = atoll(env_kv);
+        }
+        if (env_frac != nullptr && atoll(env_frac) > 0) {
+            c.max_frac = atoll(env_frac);
+        }
+        return c;
+    }();
+    return config;
+}
+
+enum ggml_cuda_fattn_sparse_rdna3_path {
+    GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_F16 = 0,
+    GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_Q8_0,
+    GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_Q4_0,
+    GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_Q8_0_Q4_0,
+    GGML_CUDA_FATTN_SPARSE_RDNA3_WMMA_8x8,
+    GGML_CUDA_FATTN_SPARSE_RDNA3_N_PATHS,
+};
+
+// log once per path so that the logs show which path was taken
+static inline void ggml_cuda_fattn_sparse_rdna3_log_once(const ggml_cuda_fattn_sparse_rdna3_path path, const ggml_tensor * dst) {
+    static bool logged[GGML_CUDA_FATTN_SPARSE_RDNA3_N_PATHS] = {};
+    if (logged[path]) {
+        return;
+    }
+    logged[path] = true;
+
+    static const char * const names[GGML_CUDA_FATTN_SPARSE_RDNA3_N_PATHS] = {
+        "tile f16", "tile-direct q8_0", "tile-direct q4_0", "tile-direct q8_0/q4_0", "wmma 8x8",
+    };
+    GGML_LOG_INFO("%s: RDNA3 sparse FA: %s (D=%d, n_kv=%d, n_kv_max=%d, n_q=%d)\n", __func__, names[path],
+        int(dst->src[0]->ne[0]), int(dst->src[1]->ne[1]), int(ggml_get_op_params_i32(dst, 4)), int(dst->src[0]->ne[1]));
+}
+#endif // GGML_USE_HIP
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
               typename T_src, typename T_dst>
@@ -822,10 +876,28 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
+                    half2 * dst;
+                    if constexpr (use_swizzle) {
+                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
+                    } else {
+                        dst = tile_KV + i*stride_tile + k*cpy_ne;
+                    }
+
                     const half2 * src;
                     if constexpr (use_sparse) {
+                        // zero-fill from registers: a runtime choice between a global pointer and the local zero array forces scratch memory
                         const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
+                        if (index >= 0) {
+                            ggml_cuda_memcpy_1<cpy_nb>(dst, KV + int64_t(index)*stride_KV + k*cpy_ne);
+                        } else {
+                            half2 tmp_zero[cpy_ne];
+#pragma unroll
+                            for (int l = 0; l < cpy_ne; ++l) {
+                                tmp_zero[l] = make_half2(0.0f, 0.0f);
+                            }
+                            ggml_cuda_memcpy_1<cpy_nb>(dst, tmp_zero);
+                        }
+                        continue;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
@@ -835,13 +907,6 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         }
                     } else {
                         src = zero;
-                    }
-
-                    half2 * dst;
-                    if constexpr (use_swizzle) {
-                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
-                    } else {
-                        dst = tile_KV + i*stride_tile + k*cpy_ne;
                     }
 
                     ggml_cuda_memcpy_1<cpy_nb>(dst, src);
@@ -934,6 +999,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
 // Quantized K/V rows (Q8_0, Q4_0) dequantized while loading to the tile, used by the tile kernel on RDNA3.
 // KV points at row 0 and the column of the first element of the tile, a row is stride_KV blocks apart.
+// With a sparse index list (KV_indirection) row k_VKQ_0 + i is indices[k_VKQ_0 + i]; rows at or past the list length (i >= i_sup,
+// only in the oob_check iteration) are not loaded and read as zero, the caller masks them out of the softmax.
 template <ggml_type type_KV, int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, typename T_dst>
 struct flash_attn_load_tile_quant {
     using T_blk = std::conditional_t<type_KV == GGML_TYPE_Q8_0, block_q8_0, block_q4_0>;
@@ -1019,7 +1086,7 @@ struct flash_attn_load_tile_quant {
     template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>     \
     struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false,   \
             T_BLK, T_DST> {                                                                                                      \
-        static_assert(!use_sparse, "sparse attention reads F16 K/V only");                                                       \
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");                                      \
         static __device__ __forceinline__ void load(                                                                             \
                 const T_BLK * const __restrict__ KV, T_DST * const __restrict__ tile_KV, const int D2, const int stride_KV,      \
                 const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {                                \
