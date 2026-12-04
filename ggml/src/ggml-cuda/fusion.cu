@@ -2479,6 +2479,89 @@ static int ggml_cuda_try_fuse_li_gather(ggml_backend_cuda_context * cuda_ctx, gg
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// SCALE(1/hc) -> VIEW(first n_lo columns) -> SILU on the merged [n_lo + hc, T] down_inject matmul output (qwen4exp hc_mix).
+// The SCALE result is also read by the inject view, so it stays an output of the fusion: one kernel writes both it and
+// silu(lo). Same expressions as the separate SCALE and SILU kernels, so the results are bit-identical.
+static int ggml_cuda_try_fuse_hc_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_HC_FUSION") != nullptr;
+    if (disabled || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    const std::initializer_list<enum ggml_op> ops = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops, { i, i + 2 })) {
+        return 0;
+    }
+
+    ggml_tensor *       scale = cgraph->nodes[i];
+    const ggml_tensor * view  = cgraph->nodes[i + 1];
+    ggml_tensor *       silu  = cgraph->nodes[i + 2];
+
+    const ggml_tensor * x = scale->src[0];
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}}) ||
+            x->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(scale) || !ggml_is_contiguous(silu) ||
+            x->ne[2] != 1 || x->ne[3] != 1 || !ggml_are_same_shape(x, scale) ||
+            view->view_src != scale || view->view_offs != 0 || view->nb[1] != scale->nb[1] ||
+            view->ne[0] > scale->ne[0] || view->ne[1] != scale->ne[1] || view->ne[2] != 1 || view->ne[3] != 1 ||
+            !ggml_are_same_shape(view, silu)) {
+        return 0;
+    }
+
+    // one thread per element: the scale may run in place on x, but the silu result must not touch x
+    if (ggml_cuda_tensors_overlap(silu, x) || ggml_cuda_tensors_overlap(silu, scale) ||
+            (x->data != scale->data && ggml_cuda_tensors_overlap(x, scale))) {
+        return 0;
+    }
+
+    ggml_cuda_op_scale_silu_lo(*cuda_ctx, scale, silu);
+    return 2;
+}
+
+// SIGMOID -> SCALE -> DSV4_HC_POST (qwen4exp hc_combine with the merged down_inject matmul): the scatter weights
+// scale*sigmoid(x) are computed inside the post kernel. x is a view of the merged [n_lo + hc, T] matmul output,
+// so it is read with its own strides. The merged layout puts the 1/hc SCALE before the split, so unlike the
+// SCALE -> SIGMOID -> SCALE chain in ggml_cuda_can_fuse there is no input scale. Bit-identical to the unfused chain:
+// the kernel evaluates scale*(1.0f/(1.0f + expf(-(1.0f*x)))) and the SCALE kernel adds a zero bias to a positive
+// number, which changes nothing. GGML_CUDA_NO_HC_FUSION disables this matcher.
+static int ggml_cuda_try_fuse_hc_post_sigmoid(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_HC_FUSION") != nullptr;
+    if (disabled || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    const std::initializer_list<enum ggml_op> ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops, { i + 2 })) {
+        return 0;
+    }
+
+    const ggml_tensor * sigmoid   = cgraph->nodes[i];
+    const ggml_tensor * scale_out = cgraph->nodes[i + 1];
+    ggml_tensor *       dst       = cgraph->nodes[i + 2];
+
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}})) {
+        return 0;
+    }
+
+    const ggml_tensor * post = sigmoid->src[0];
+    if (ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
+            post->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32 || scale_out->type != GGML_TYPE_F32 ||
+            post->nb[0] != sizeof(float) || post->nb[1] % sizeof(float) != 0 ||
+            post->ne[2] != 1 || post->ne[3] != 1 ||
+            !ggml_are_same_shape(post, sigmoid) || !ggml_are_same_shape(post, scale_out) ||
+            dst->src[1]->type != GGML_TYPE_F32 || post->ne[0] != dst->src[1]->ne[1] || post->ne[1] != dst->src[0]->ne[1]) {
+        return 0;
+    }
+
+    int out_nodes[] = { i + 2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out_nodes, 1)) {
+        return 0;
+    }
+
+    ggml_cuda_op_dsv4_hc_post_sigmoid(*cuda_ctx, dst, sigmoid, scale_out);
+    return 2;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2500,6 +2583,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_rms_norm_set_rows(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_hc_scale_silu(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_UNARY) {
+        if (int n = ggml_cuda_try_fuse_hc_post_sigmoid(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
