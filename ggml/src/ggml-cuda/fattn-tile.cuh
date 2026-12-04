@@ -417,6 +417,15 @@ static inline bool ggml_cuda_fattn_tile_direct_kv(const int cc, const ggml_tenso
            (GGML_CUDA_FA_Q8_0_Q4_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0);
 }
 
+// GGML_CUDA_FA_TILE_GQA_PAD=1: pad GQA ratios 3, 5, 6, 7 to ncols2 4 or 8 for quantized K/V decode, so one block dequantizes each K/V head once
+static inline bool ggml_cuda_fattn_tile_gqa_pad_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_FA_TILE_GQA_PAD");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, bool use_kv_rows, typename T_vec_dot, typename T_K>
@@ -826,18 +835,24 @@ static __global__ void flash_attn_tile(
 
     const int col_Q_0 = blockIdx.x * ncols1; // Index of the first Q column for this CUDA block to work on.
 
-    const int sequence = blockIdx.z / (ne02/ncols2);
-    const int head0 = blockIdx.z*ncols2 - sequence*ne02; // == blockIdx.z % (ne02/ncols2)
+    // gridDim.z == ntiles_z_gqa*ne12*ne03, if gqa_ratio % ncols2 != 0 the last tile of a K/V head has n_gqa_valid < ncols2 real Q heads
+    const int gqa_ratio     = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+    const int ntiles_z_gqa  = (gqa_ratio + ncols2 - 1) / ncols2;
+    const int sequence      = blockIdx.z / (ne12*ntiles_z_gqa);
+    const int z_seq         = blockIdx.z - sequence*(ne12*ntiles_z_gqa);
+    const int head_kv       = z_seq / ntiles_z_gqa;
+    const int gqa_tile      = z_seq - head_kv*ntiles_z_gqa;
+    const int head0         = head_kv*gqa_ratio + gqa_tile*ncols2; // == blockIdx.z % (ne02/ncols2) if gqa_ratio % ncols2 == 0
+    const int n_gqa_valid   = gqa_ratio - gqa_tile*ncols2;         // >= ncols2 except for a padded tile
     // For sparse attention, ne11 is the capacity of each index list, not the KV cache length.
     const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
     const int32_t * rows = use_sparse ? KV_max + list*ne11 :
         use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     __builtin_assume(!use_kv_rows || rows != nullptr);
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head0) : bias;
-    const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float2 * Q_f2 = Q + s03*sequence + s02* head0;
-    const T_K   * K_h2 = K + s13*sequence + s12*(head0 / gqa_ratio);
-    const T_V   * V_h2 = V + s23*sequence + s22*(head0 / gqa_ratio); // K and V have same shape
+    const T_K   * K_h2 = K + s13*sequence + s12*head_kv;
+    const T_V   * V_h2 = V + s23*sequence + s22*head_kv; // K and V have same shape
 
     const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
 
@@ -898,8 +913,11 @@ static __global__ void flash_attn_tile(
         for (int i0 = 0; i0 < DKQp; i0 += np*warp_size*cpy_ne_D) {
             if (i0 + np*warp_size*cpy_ne_D <= DKQ || i0 + (threadIdx.y % np)*(warp_size*cpy_ne_D) + threadIdx.x*cpy_ne_D < DKQ) {
                 __align__(16) float tmp_f[cpy_ne_D] = {0.0f};
-                ggml_cuda_memcpy_1<sizeof(tmp_f)>
-                    (tmp_f, Q_f2 + c*s02 + fastmodulo(col_Q_0 + j, ne01)*s01 + i0/2 + (threadIdx.y % np)*(warp_size*(cpy_ne_D/2)) + threadIdx.x*(cpy_ne_D/2));
+                // padded GQA columns stay zero
+                if (c < n_gqa_valid) {
+                    ggml_cuda_memcpy_1<sizeof(tmp_f)>
+                        (tmp_f, Q_f2 + c*s02 + fastmodulo(col_Q_0 + j, ne01)*s01 + i0/2 + (threadIdx.y % np)*(warp_size*(cpy_ne_D/2)) + threadIdx.x*(cpy_ne_D/2));
+                }
 
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
@@ -1036,7 +1054,7 @@ static __global__ void flash_attn_tile(
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int jc = jc0 + (threadIdx.y/np)*cpw;
-            const float sink = sinks[head0 + jc % ncols2];
+            const float sink = jc % ncols2 < n_gqa_valid ? sinks[head0 + jc % ncols2] : 0.0f;
 
             float KQ_max_new_j = fmaxf(KQ_max[jc0], sink);
             const float KQ_max_scale = expf(KQ_max[jc0] - KQ_max_new_j);
@@ -1071,6 +1089,10 @@ static __global__ void flash_attn_tile(
 
         if (ncols1 > 1 && col_Q_0 + j >= int(ne01.z)) {
             return;
+        }
+
+        if (c >= n_gqa_valid) {
+            continue; // padded GQA column: no dst, no meta
         }
 
         const float rowsum = gridDim.y == 1 ? KQ_sum[jc0] : 1.0f;
@@ -1318,6 +1340,20 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
         if (use_gqa_opt && gqa_ratio % 4 == 0) {
             launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap, type_K, type_V, false, rows_nobias>(ctx, dst);
             return;
+        }
+
+        // padded GQA groups, the kernel skips the columns >= gqa_ratio of the last tile
+        if constexpr (type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) {
+            if (use_gqa_opt && Q->ne[1] <= FATTN_TILE_DIRECT_KV_MAX_NE1 && ggml_cuda_fattn_tile_gqa_pad_enabled()) {
+                if (gqa_ratio == 3) {
+                    launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap, type_K, type_V, false, rows_nobias>(ctx, dst);
+                    return;
+                }
+                if (gqa_ratio >= 5 && gqa_ratio <= 7) {
+                    launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap, type_K, type_V, false, rows_nobias>(ctx, dst);
+                    return;
+                }
+            }
         }
 
         if (use_gqa_opt && gqa_ratio % 2 == 0) {

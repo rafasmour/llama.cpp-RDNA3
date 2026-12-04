@@ -16823,6 +16823,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [w2 fa-decode-quant-kv] decode and verify batches nb 1..8 with q8_0/q4_0 K/V for GGML_CUDA_FA_TILE_GQA_PAD (GQA 3, 5, 6, 7 are padded to
+    // 4 or 8 Q columns per block, the padded columns must not be written) and GGML_CUDA_FA_DECODE_SPLIT_CAP (long kv, many KV splits).
+    for (auto [type_K, type_V] : {std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, std::pair{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}, std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
+        for (int64_t nr : {3, 6, 7}) {
+            for (int64_t nb : {1, 2, 3, 4, 5, 6, 7, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {nr, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+            }
+        }
+        for (int64_t nb : {1, 4, 8}) {
+            // a single K/V head (the padded group is at the end of the Q tensor), a shorter kv, D = 512 with 2 K/V heads
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {6, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1280, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {6, 1}, 4096, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+            // attention sinks, two sequences
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, nb, true, true,  0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {3, 2}, 4096, nb, true, true,  0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+        }
+        for (int64_t nb : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            // D = 512 with V a view of K (Gemma 4 global layers), GQA 6 and 8, a long kv for a capped split count
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {6, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false, type_K == type_V));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+        }
+    }
+    // [end w2 fa-decode-quant-kv]
+
     // Sparse mask hint: supported decode/prefill layouts and dense fallbacks.
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 2}, 4096, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  768));
@@ -17975,6 +18000,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t nq : {256, 512, 1024, 2048}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     }
+    // [w2 fa-decode-quant-kv] single-token decode with quantized K/V at 32k and 96k: GQA 6 (Qwen3.8 27B), GQA 8 (Qwen4, Gemma 4 global layers, D = 512 with V a view of K), GQA 2
+    for (auto [type_K, type_V] : {std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q8_0}, std::pair{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}, std::pair{GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
+        for (int64_t kv : {32768, 98304}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false, type_K == type_V));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 16, {2, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false));
+        }
+    }
+    // [end w2 fa-decode-quant-kv]
     // prompt batches after 32k tokens: GQA 6 (Qwen3.8 27B), head size 512 with GQA 8 and V a view of K (Gemma 4 31B global layers), GQA 4 (Nemotron 3.5 Bolt E4B global layers)
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 32768 +  512,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {8, 1}, 32768 +  512,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, true));
