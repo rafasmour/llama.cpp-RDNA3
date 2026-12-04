@@ -226,7 +226,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
                         !cparams.embeddings;
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
-        prune_shared = !cparams.embeddings_layer_inp[il];
+        prune_shared = !cparams.layer_inp_extract(il);
     }
 
     int64_t n_rows = n_tokens;

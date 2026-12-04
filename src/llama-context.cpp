@@ -212,9 +212,10 @@ llama_context::llama_context(
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
-    cparams.embeddings_layer_inp_dev = false;
-    cparams.embeddings_nextn_dev     = false;
-    cparams.ctx_state_src            = nullptr;
+    cparams.embeddings_layer_inp_dev  = false;
+    cparams.embeddings_layer_inp_skip = false;
+    cparams.embeddings_nextn_dev      = false;
+    cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
     cparams.ctx_type          = params.ctx_type;
@@ -1446,6 +1447,11 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     cparams.embeddings_layer_inp_dev = value;
 
     layer_inp_dev_alloc();
+}
+
+void llama_context::set_embeddings_layer_inp_skip(bool value) {
+    // the graph without the extraction is never larger, so no reserve; the graph reuse compares the flag
+    cparams.embeddings_layer_inp_skip = value;
 }
 
 bool llama_context::supports_embd_row() const {
@@ -2817,7 +2823,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         return extracted;
     }
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-        if (!cparams.embeddings_layer_inp[il]) {
+        if (!cparams.layer_inp_extract(il)) {
             continue;
         }
         if (!embd_layer_inp[il].has_data()) {
@@ -4795,6 +4801,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
+}
+
+void llama_set_embeddings_layer_inp_skip(llama_context * ctx, bool value) {
+    ctx->set_embeddings_layer_inp_skip(value);
 }
 
 bool llama_supports_embd_row(const llama_context * ctx) {

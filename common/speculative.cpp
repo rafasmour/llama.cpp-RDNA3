@@ -217,6 +217,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // the number of trailing prompt positions whose target features this implementation reads, -1 = all
+    virtual int32_t n_prompt_tail() const { return -1; }
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -1015,6 +1018,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // see n_prompt_tail(), -1 = all prompt rows
+    int32_t prompt_tail = -1;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1025,6 +1031,27 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ true,
         });
+
+        // when every draft layer attends to a window of n_swa positions, the drafts (blocks at positions >= the
+        // prompt length, see draft()) never read the features of the prompt rows before the last n_swa positions.
+        // skipping them lets the target drop the work that only their extraction needs, e.g. Gemma 4's KV-shared
+        // layers (env LLAMA_DFLASH_PROMPT_TAIL=0 disables)
+        const llama_model * model_dft = llama_get_model(this->params.ctx_dft);
+        const int32_t n_swa = llama_model_n_swa(model_dft);
+        bool all_swa = n_swa > 0;
+        for (int32_t il = 0; all_swa && il < llama_model_n_layer(model_dft); ++il) {
+            all_swa = llama_model_is_swa_layer(model_dft, il);
+        }
+        const char * env = getenv("LLAMA_DFLASH_PROMPT_TAIL");
+        if (all_swa && (env == nullptr || atoi(env) != 0)) {
+            // +1: one row of margin
+            prompt_tail = n_swa + 1;
+            LOG_INF("%s: DFlash reads the target features of the last %d prompt positions only\n", __func__, prompt_tail);
+        }
+    }
+
+    int32_t n_prompt_tail() const override {
+        return prompt_tail;
     }
 
 protected:
@@ -3575,6 +3602,23 @@ common_speculative_draft_params & common_speculative_get_draft_params(
     GGML_ASSERT(seq_id < (llama_seq_id) spec->dparams.size());
 
     return spec->dparams[seq_id];
+}
+
+int32_t common_speculative_n_prompt_tail(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return -1;
+    }
+
+    int32_t n_tail = 0;
+    for (const auto & impl : spec->impls) {
+        const int32_t n = impl->n_prompt_tail();
+        if (n < 0) {
+            return -1;
+        }
+        n_tail = std::max(n_tail, n);
+    }
+
+    return n_tail;
 }
 
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt) {
