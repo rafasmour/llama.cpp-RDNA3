@@ -1333,6 +1333,121 @@ bool ggml_cuda_op_rms_norm2(ggml_backend_cuda_context & ctx, const ggml_tensor *
     return true;
 }
 
+// RMS norm without weight of the rows of V, stored in the K/V cache (VIEW + SET_ROWS): one block per row as the vector path of
+// rms_norm_f32 with the same block size, so the norm is the same; the row goes to cache row idx[token] at column head*ncols.
+template <int block_size, typename D, typename idx_t>
+static __global__ void rms_norm_set_rows_f32(const float * x, const idx_t * idxs, char * dst, const int ncols, const int nheads,
+                                             const int64_t nb_dst_row, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const int ncols4 = ncols / 4;
+    const float4 * x4 = (const float4 *) (x + (int64_t) row*ncols);
+
+    float4 xs = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  tmp = 0.0f;
+    if (tid < ncols4) {
+        xs  = x4[tid];
+        tmp = xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    if (tid < ncols4) {
+        const int t = row / nheads;
+        const int h = row - t*nheads;
+        D * d = (D *) (dst + (int64_t) idxs[t]*nb_dst_row) + (int64_t) h*ncols + 4*tid;
+        float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+#if defined(GGML_USE_HIP)
+        // the F32 product is rounded before the conversion, as in the unfused path: no mixed-precision FMA to F16
+        asm volatile("" : "+v"(r.x), "+v"(r.y), "+v"(r.z), "+v"(r.w));
+#endif // defined(GGML_USE_HIP)
+        d[0] = ggml_cuda_cast<D>(r.x);
+        d[1] = ggml_cuda_cast<D>(r.y);
+        d[2] = ggml_cuda_cast<D>(r.z);
+        d[3] = ggml_cuda_cast<D>(r.w);
+    }
+}
+
+template <typename D, typename idx_t>
+static void rms_norm_set_rows_f32_cuda(const float * x, const idx_t * idxs, char * dst, const int ncols, const int nheads, const int nrows,
+                                       const int64_t nb_dst_row, const float eps, cudaStream_t stream) {
+    const int n4 = ncols / 4;
+    const dim3 blocks_num(nrows, 1, 1);
+#define RMS_NORM_SET_ROWS_LAUNCH(BS) \
+    do { \
+        const ggml_cuda_kernel_launch_params launch_params{ blocks_num, dim3(BS, 1, 1), BS > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+        ggml_cuda_kernel_launch(rms_norm_set_rows_f32<BS, D, idx_t>, launch_params, x, idxs, dst, ncols, nheads, nb_dst_row, eps); \
+    } while (0)
+    // the block sizes of rms_norm_f32_dispatch for one float4 per thread
+    if (n4 <= 32) {
+        RMS_NORM_SET_ROWS_LAUNCH(32);
+    } else if (n4 <= 128) {
+        RMS_NORM_SET_ROWS_LAUNCH(128);
+    } else if (n4 <= 256) {
+        RMS_NORM_SET_ROWS_LAUNCH(256);
+    } else if (n4 <= 512) {
+        RMS_NORM_SET_ROWS_LAUNCH(512);
+    } else {
+        RMS_NORM_SET_ROWS_LAUNCH(1024);
+    }
+#undef RMS_NORM_SET_ROWS_LAUNCH
+}
+
+bool ggml_cuda_op_rms_norm_set_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * norm, const ggml_tensor * set_rows) {
+    const ggml_tensor * x    = norm->src[0];
+    const ggml_tensor * rows = set_rows->src[0];
+    const ggml_tensor * idx  = set_rows->src[1];
+
+    float eps = 0.0f;
+    memcpy(&eps, norm->op_params, sizeof(float));
+
+    const int64_t ncols  = x->ne[0];
+    const int64_t nheads = x->ne[1];
+    const int64_t ntok   = x->ne[2];
+    // contiguous F32 rows of whole float4 (the vector path of rms_norm_f32), 2D rows and indices
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[3] != 1 || ncols % 4 != 0 || ncols/4 > 1024 || !ggml_cuda_is_aligned(x, 16) ||
+            rows->ne[0] != ncols*nheads || rows->ne[1] != ntok || rows->ne[2] != 1 || rows->ne[3] != 1 ||
+            idx->ne[0] != ntok || idx->ne[1] != 1 || idx->ne[2] != 1 || !ggml_is_contiguous(idx) ||
+            set_rows->ne[2] != 1 || set_rows->ne[3] != 1 || ntok*nheads > INT_MAX) {
+        return false;
+    }
+
+    const char * idx_d = (const char *) idx->data;
+    char * dst_d = (char *) set_rows->data;
+    const float * x_d = (const float *) x->data;
+    const int64_t nb1 = set_rows->nb[1];
+    cudaStream_t stream = ctx.stream();
+
+#define RMS_NORM_SET_ROWS_TYPES(D) \
+    do { \
+        if (idx->type == GGML_TYPE_I64) { \
+            rms_norm_set_rows_f32_cuda<D, int64_t>(x_d, (const int64_t *) idx_d, dst_d, ncols, nheads, ntok*nheads, nb1, eps, stream); \
+        } else { \
+            rms_norm_set_rows_f32_cuda<D, int32_t>(x_d, (const int32_t *) idx_d, dst_d, ncols, nheads, ntok*nheads, nb1, eps, stream); \
+        } \
+    } while (0)
+    switch (set_rows->type) {
+        case GGML_TYPE_F16:
+            RMS_NORM_SET_ROWS_TYPES(half);
+            return true;
+        case GGML_TYPE_F32:
+            RMS_NORM_SET_ROWS_TYPES(float);
+            return true;
+        case GGML_TYPE_BF16:
+            RMS_NORM_SET_ROWS_TYPES(nv_bfloat16);
+            return true;
+        default:
+            return false;
+    }
+#undef RMS_NORM_SET_ROWS_TYPES
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
