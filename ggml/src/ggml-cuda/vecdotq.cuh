@@ -1418,6 +1418,26 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     return d * sumi;
 }
 
+// The grid table I-quants with a wider step (RDNA3 mat-vec with several columns): a call covers vdr/2 consecutive sub-blocks of 32 values,
+// the dependent table loads of the sub-blocks are then in flight together. iqs is in 0, vdr, .., 16 - vdr.
+#define MMVQ_IQ_VDR_WRAPPER(name) \
+    template <int vdr> \
+    static __device__ __forceinline__ float vec_dot_##name##_q8_1_vdr( \
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) { \
+        float sum = 0.0f; \
+    _Pragma("unroll") \
+        for (int v = 0; v < vdr/2; ++v) { \
+            const int iqs_v = iqs + 2*v; \
+            sum += vec_dot_##name##_q8_1(vbq, bq8_1, kbx, iqs_v); \
+        } \
+        return sum; \
+    }
+
+MMVQ_IQ_VDR_WRAPPER(iq2_s)
+MMVQ_IQ_VDR_WRAPPER(iq3_xxs)
+MMVQ_IQ_VDR_WRAPPER(iq3_s)
+#undef MMVQ_IQ_VDR_WRAPPER
+
 #define VDR_IQ1_S_Q8_1_MMVQ 1
 #define VDR_IQ1_S_Q8_1_MMQ  1
 

@@ -4,6 +4,7 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -99,13 +100,41 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_RDNA3_0,
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
-    MMVQ_PARAMETERS_ORIN
+    MMVQ_PARAMETERS_ORIN,
+    // Never the table of a device: opt-in variants of MMVQ_PARAMETERS_RDNA3_0 for the grid table I-quants (IQ2_S, IQ3_XXS, IQ3_S) with 4 to 8
+    // columns, selected per launch by GGML_CUDA_MMVQ_IQ_MULTIROW (see ggml_cuda_mmvq_iq_multirow). Several rows per block share the q8_1 loads
+    // and scales of the columns; _VDR4 also takes two sub-blocks of 32 values per step.
+    MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2,
+    MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4,
+    MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS4
 };
+
+static constexpr __host__ __device__ bool mmvq_is_iq_multirow_table(const mmvq_parameter_table_id table_id) {
+    return table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2 || table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4 ||
+           table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS4;
+}
+
+static constexpr __host__ __device__ bool mmvq_is_iq_multirow_type(const ggml_type type) {
+    return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
+}
+
+// The table a kernel uses: the one of the device, or on RDNA3 (RX 7900 XT) the IQ multi-row variant that it was instantiated for.
+static constexpr __host__ __device__ mmvq_parameter_table_id mmvq_effective_table_id(
+        const mmvq_parameter_table_id device_table_id, const mmvq_parameter_table_id alt_table_id) {
+    return device_table_id == MMVQ_PARAMETERS_RDNA3_0 && mmvq_is_iq_multirow_table(alt_table_id) ? alt_table_id : device_table_id;
+}
 
 // The vdr of a type for a number of dst columns. On RDNA3 (RX 7900 XT) a thread takes wider steps with several
 // columns: the scales of the block and the scale and sum of each q8_1 column are then read and applied for more values
 // at once, and that per-column work is what limits the kernel there.
 static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id) {
+    if (mmvq_is_iq_multirow_table(table_id)) {
+        // the I-quant variants of RDNA3: with ncols_dst > 1 each thread of _VDR4 takes two of the sub-blocks (of 32 values) of a block
+        if (table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4 && ncols_dst > 1 && mmvq_is_iq_multirow_type(type)) {
+            return 4;
+        }
+        table_id = MMVQ_PARAMETERS_RDNA3_0;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
         switch (type) {
             case GGML_TYPE_Q4_K:
@@ -141,6 +170,12 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type, 
             return vec_dot_q4_0_q8_1_vdr<4>;
         case GGML_TYPE_Q8_0:
             return vdr == 8 ? vec_dot_q8_0_q8_1_vdr<8> : vec_dot_q8_0_q8_1_vdr<4>;
+        case GGML_TYPE_IQ2_S:
+            return vec_dot_iq2_s_q8_1_vdr<4>;
+        case GGML_TYPE_IQ3_XXS:
+            return vec_dot_iq3_xxs_q8_1_vdr<4>;
+        case GGML_TYPE_IQ3_S:
+            return vec_dot_iq3_s_q8_1_vdr<4>;
         default:
             return nullptr;
     }
@@ -199,6 +234,25 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
         return MMVQ_PARAMETERS_PASCAL_DP4A;
     }
     return MMVQ_PARAMETERS_GENERIC;
+}
+
+// GGML_CUDA_MMVQ_IQ_MULTIROW (opt-in, RDNA3 desktop only): IQ2_S, IQ3_XXS and IQ3_S mat-vec with 4 to 8 columns (speculative verify batches)
+// with several rows per block, so that the q8_1 loads and the per-column scales are shared by the rows. Also the fused gate/up (GLU) launch.
+// 1: 2 rows per block, 2: 2 rows per block and two sub-blocks per thread and step, 4: 4 rows per block. Any other non-zero value is 1.
+// Returns MMVQ_PARAMETERS_GENERIC (never a device table here) when off.
+static mmvq_parameter_table_id mmvq_iq_multirow_table_id() {
+    static const mmvq_parameter_table_id table_id = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_IQ_MULTIROW");
+        const int    v = e ? atoi(e) : 0;
+        return v == 0 ? MMVQ_PARAMETERS_GENERIC : v == 2 ? MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4 :
+               v == 4 ? MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS4 : MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2;
+    }();
+    return table_id;
+}
+
+bool ggml_cuda_mmvq_iq_multirow(const ggml_type type, const int cc, const int64_t ncols) {
+    return GGML_CUDA_CC_IS_RDNA3_0(cc) && mmvq_is_iq_multirow_type(type) && ncols >= 4 && ncols <= MMVQ_MAX_BATCH_SIZE &&
+           mmvq_iq_multirow_table_id() != MMVQ_PARAMETERS_GENERIC;
 }
 
 // Per-architecture maximum batch size for which MMVQ should be used for MUL_MAT_ID.
@@ -715,6 +769,12 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2 || table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4) {
+        return ncols_dst >= 4 ? 2 : 1;
+    }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS4) {
+        return ncols_dst >= 4 ? 4 : 1; // ncols_dst*4 <= 32 lanes for the fused outputs
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -783,7 +843,7 @@ static constexpr __host__ __device__ bool mmvq_mixed_shared_expert(const ggml_ty
 
 // type_shared: type of the shared expert if it differs from type, see mmvq_mixed_shared_expert
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false,
-    ggml_type type_shared = GGML_TYPE_COUNT>
+    ggml_type type_shared = GGML_TYPE_COUNT, mmvq_parameter_table_id alt_table_id = MMVQ_PARAMETERS_GENERIC>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -799,7 +859,7 @@ static __global__ void mul_mat_vec_q(
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
-    constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+    constexpr mmvq_parameter_table_id table_id = mmvq_effective_table_id(get_device_table_id(), alt_table_id);
     constexpr int vdr = get_vdr_mmvq(type, ncols_dst, table_id);
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
@@ -1277,7 +1337,7 @@ static std::pair<dim3, dim3> calc_launch_params(
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
+template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, mmvq_parameter_table_id alt_table_id = MMVQ_PARAMETERS_GENERIC>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1303,7 +1363,7 @@ static void mul_mat_vec_q_switch_fusion(
         }
 #endif // GGML_USE_HIP
         GGML_ASSERT(fusion.shared_type == GGML_TYPE_COUNT);
-        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
+        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, GGML_TYPE_COUNT, alt_table_id>, launch_params,
              vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
              sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1311,7 +1371,7 @@ static void mul_mat_vec_q_switch_fusion(
     }
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, GGML_TYPE_COUNT, alt_table_id>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1450,6 +1510,41 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    // 4 to 8 columns. With GGML_CUDA_MMVQ_IQ_MULTIROW the I-quants with grid tables run the multi-row variant of the RDNA3 table.
+    const auto launch_few_columns = [&](auto ncols_tag) {
+        constexpr int c_ncols_dst = decltype(ncols_tag)::value;
+
+        const auto launch = [&](auto alt_table_tag) {
+            constexpr mmvq_parameter_table_id c_alt = decltype(alt_table_tag)::value;
+            const mmvq_parameter_table_id launch_table_id = c_alt == MMVQ_PARAMETERS_GENERIC ? table_id : c_alt;
+            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, launch_table_id);
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, c_alt>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                 dims.first, dims.second, 0, ids_stride, stream);
+        };
+
+        if constexpr (mmvq_is_iq_multirow_type(type)) {
+            if (ggml_cuda_mmvq_iq_multirow(type, cc, c_ncols_dst)) {
+                // rows past the end of the matrix would be read otherwise
+                const mmvq_parameter_table_id mr = mmvq_iq_multirow_table_id();
+                if (mr == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS4 && nrows_x % 4 == 0) {
+                    launch(std::integral_constant<mmvq_parameter_table_id, MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS4>{});
+                    return;
+                }
+                if (mr == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4 && nrows_x % 2 == 0) {
+                    launch(std::integral_constant<mmvq_parameter_table_id, MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2_VDR4>{});
+                    return;
+                }
+                if (mr == MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2 && nrows_x % 2 == 0) {
+                    launch(std::integral_constant<mmvq_parameter_table_id, MMVQ_PARAMETERS_RDNA3_0_IQ_ROWS2>{});
+                    return;
+                }
+            }
+        }
+        launch(std::integral_constant<mmvq_parameter_table_id, MMVQ_PARAMETERS_GENERIC>{});
+    };
+
     switch (ncols_dst) {
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
@@ -1498,46 +1593,21 @@ static void mul_mat_vec_q_switch_ncols_dst(
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
                  dims.first, dims.second, 0, ids_stride, stream);
         } break;
-        case 4: {
-            constexpr int c_ncols_dst = 4;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 5: {
-            constexpr int c_ncols_dst = 5;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 6: {
-            constexpr int c_ncols_dst = 6;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 7: {
-            constexpr int c_ncols_dst = 7;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 8: {
-            constexpr int c_ncols_dst = 8;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
+        case 4:
+            launch_few_columns(std::integral_constant<int, 4>{});
+            break;
+        case 5:
+            launch_few_columns(std::integral_constant<int, 5>{});
+            break;
+        case 6:
+            launch_few_columns(std::integral_constant<int, 6>{});
+            break;
+        case 7:
+            launch_few_columns(std::integral_constant<int, 7>{});
+            break;
+        case 8:
+            launch_few_columns(std::integral_constant<int, 8>{});
+            break;
         default:
             GGML_ABORT("fatal error");
     }
