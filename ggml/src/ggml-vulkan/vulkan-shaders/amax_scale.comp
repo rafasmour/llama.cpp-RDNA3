@@ -1,0 +1,77 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Activation scale in front of an expert down projection (llm_graph_context::build_amax_src1_f16), one workgroup per row:
+//
+//   e[row]      = exp(s2 * clamp(ceil(s1 * log(s0 * max|x[row, :]|)), lo, hi))
+//   dst[row, :] = x[row, :] / e[row]
+//
+// Same single precision operations in the same order as the chain abs, max pool, scale, log, scale, ceil, clamp, scale, exp, div.
+// The workgroup reads its whole row before it writes, so dst may be x.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n;
+    uint nrows;
+    uint x_offset;
+    uint d_offset;
+    uint e_offset;
+    float s0;
+    float s1;
+    float lo;
+    float hi;
+    float s2;
+} p;
+
+layout(binding = 0, std430) readonly  buffer X { float data_x[]; };
+layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 2, std430) writeonly buffer E { float data_e[]; };
+
+#define FLT_MAX 3.402823466e+38F
+
+shared float sh[BLOCK_SIZE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (row >= p.nrows) {
+        return;
+    }
+
+    const uint xb = p.x_offset + row * p.n;
+    const uint db = p.d_offset + row * p.n;
+
+    float amax = -FLT_MAX;
+    for (uint i = tid; i < p.n; i += BLOCK_SIZE) {
+        amax = max(amax, abs(data_x[xb + i]));
+    }
+    sh[tid] = amax;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh[tid] = max(sh[tid], sh[tid + s]);
+        }
+        barrier();
+    }
+    amax = sh[0];
+
+    float t = amax * p.s0 + 0.0f;
+    t = log(t);
+    t = t * p.s1 + 0.0f;
+    t = ceil(t);
+    t = clamp(t, p.lo, p.hi);
+    t = t * p.s2 + 0.0f;
+    const float e = exp(t);
+
+    if (tid == 0) {
+        data_e[p.e_offset + row] = e;
+    }
+    for (uint i = tid; i < p.n; i += BLOCK_SIZE) {
+        data_d[db + i] = data_x[xb + i] / e;
+    }
+}
