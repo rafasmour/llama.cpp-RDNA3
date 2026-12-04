@@ -199,7 +199,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(
     // Without GGML_CUDA_MMQ_FEW_IQ few-row MMQ does not take I-quants on RDNA3, so this does not change anything there.
     if (tensor->op == GGML_OP_MUL_MAT && GGML_CUDA_CC_IS_RDNA3_0(cc) &&
             (src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S) &&
-            ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc) && !ggml_cuda_mmvq_iq_multirow(src0->type, cc, src1->ne[1])) {
+            ggml_cuda_should_use_mmq_few(src0, src1, nullptr, tensor, cc) && !ggml_cuda_mmvq_iq_multirow(src0->type, cc, src1->ne[1])) {
         return false;
     }
 
@@ -230,7 +230,7 @@ static const ggml_tensor * ggml_cuda_q8_1_consumer(const ggml_backend_cuda_conte
         // few-row MMQ quantizes src1 itself and goes before MMVQ in ggml_cuda_mul_mat
         const bool mmvq = n->op == GGML_OP_MUL_MAT_ID
             ? n->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) && src1->ne[1] == 1
-            : ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
+            : ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, n, cc);
         const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                        ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                        src0->view_src;
