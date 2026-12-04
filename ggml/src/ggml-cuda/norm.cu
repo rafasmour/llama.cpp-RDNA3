@@ -1262,18 +1262,20 @@ bool ggml_cuda_op_rms_norm2(ggml_backend_cuda_context & ctx, const ggml_tensor *
         return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[0] == ncols && ggml_nrows(t) == nrows &&
                t->nb[2] == t->nb[1]*t->ne[1] && t->nb[3] == t->nb[2]*t->ne[2] && ggml_cuda_is_aligned(t, 16) && t->nb[1] % 16 == 0;
     }(r);
-    const bool weights_ok = w1->type == GGML_TYPE_F32 && w2->type == GGML_TYPE_F32 && ggml_nelements(w1) == ncols && ggml_nelements(w2) == ncols &&
+    // w1 and w2 are read as one row of ncols values: a weight broadcast over the rows can have ncols values in another shape
+    const bool weights_ok = w1->type == GGML_TYPE_F32 && w2->type == GGML_TYPE_F32 && w1->ne[0] == ncols && w2->ne[0] == ncols &&
+                            ggml_nelements(w1) == ncols && ggml_nelements(w2) == ncols &&
                             ggml_is_contiguous(w1) && ggml_is_contiguous(w2) && ggml_cuda_is_aligned(w1, 16) && ggml_cuda_is_aligned(w2, 16);
     const bool outs_ok = y->type == GGML_TYPE_F32 && mul2->type == GGML_TYPE_F32 && ggml_is_contiguous(y) && ggml_is_contiguous(mul2) &&
                          ggml_nelements(y) == ncols*nrows && ggml_nelements(mul2) == ncols*nrows &&
                          ggml_cuda_is_aligned(y, 16) && ggml_cuda_is_aligned(mul2, 16);
-    const bool scale_ok = scale == nullptr || (scale->type == GGML_TYPE_F32 &&
-                          ggml_nelements(scale->src[0] == add ? scale->src[1] : scale->src[0]) == 1);
+    const ggml_tensor * scale_src = scale ? (scale->src[0] == add ? scale->src[1] : scale->src[0]) : nullptr;
+    const bool scale_ok = scale == nullptr || (scale->type == GGML_TYPE_F32 && scale_src->type == GGML_TYPE_F32 && ggml_nelements(scale_src) == 1);
     if (ncols % 4 != 0 || n4 > 4096 || nrows > INT_MAX || !rows_ok || !weights_ok || !outs_ok || !scale_ok) {
         return false;
     }
 
-    const float * scale_ptr = scale ? (const float *) (scale->src[0] == add ? scale->src[1] : scale->src[0])->data : nullptr;
+    const float * scale_ptr = scale_src ? (const float *) scale_src->data : nullptr;
 
     void * q8_1 = nullptr;
     int64_t q_args[8];

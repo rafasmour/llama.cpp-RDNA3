@@ -2258,6 +2258,7 @@ static int ggml_cuda_try_fuse_rms_norm2(ggml_backend_cuda_context * cuda_ctx, gg
         const ggml_tensor * r  = add->src[0] == mul1 ? add->src[1] : add->src[0];
         const ggml_tensor * w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
         const ggml_tensor * w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+        const ggml_tensor * s  = scale ? (scale->src[0] == add ? scale->src[1] : scale->src[0]) : nullptr;
         const ggml_tensor * y  = scale ? scale : add;
         auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
             const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
@@ -2273,7 +2274,7 @@ static int ggml_cuda_try_fuse_rms_norm2(ggml_backend_cuda_context * cuda_ctx, gg
                     return 0;
                 }
             }
-            if (overlap(out, w1) || overlap(out, w2)) {
+            if (overlap(out, w1) || overlap(out, w2) || (s && overlap(out, s))) {
                 return 0;
             }
         }

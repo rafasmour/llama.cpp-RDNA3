@@ -9848,13 +9848,27 @@ struct test_rms_norm2 : public test_case {
     const int64_t n;
     const bool scale;
     const ggml_type type_mm; // GGML_TYPE_COUNT: no mat-mul reads the results
+    const int w_bc;          // 1 / 2: w1 / w2 has the shape [w_ne0, k/w_ne0] and is broadcast over the rows (n % (k/w_ne0) == 0)
+    const int64_t w_ne0;
+    const bool x_view;       // x is a view of the first k values of longer rows
+    const int64_t n2;        // rows are [k, n, n2]
 
-    test_rms_norm2(int64_t k, int64_t n, bool scale, ggml_type type_mm) : k(k), n(n), scale(scale), type_mm(type_mm) {}
+    test_rms_norm2(int64_t k, int64_t n, bool scale, ggml_type type_mm, int w_bc = 0, int64_t w_ne0 = 1, bool x_view = false, int64_t n2 = 1)
+        : k(k), n(n), scale(scale), type_mm(type_mm), w_bc(w_bc), w_ne0(w_ne0), x_view(x_view), n2(n2) {}
 
     std::string vars() override {
         std::string s = VARS_TO_STR3(k, n, scale);
         if (type_mm != GGML_TYPE_COUNT) {
             s += "," + VAR_TO_STR(type_mm);
+        }
+        if (w_bc != 0) {
+            s += "," + VARS_TO_STR2(w_bc, w_ne0);
+        }
+        if (x_view) {
+            s += "," + VAR_TO_STR(x_view);
+        }
+        if (n2 != 1) {
+            s += "," + VAR_TO_STR(n2);
         }
         return s;
     }
@@ -9871,10 +9885,16 @@ struct test_rms_norm2 : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
-        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
-        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * x;
+        if (x_view) {
+            ggml_tensor * xl = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k + 4, n, n2);
+            x = ggml_view_3d(ctx, xl, k, n, n2, xl->nb[1], xl->nb[2], 0);
+        } else {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, n2);
+        }
+        ggml_tensor * r  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, n2);
+        ggml_tensor * w1 = w_bc == 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_ne0, k/w_ne0) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * w2 = w_bc == 2 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w_ne0, k/w_ne0) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
         ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
 
         ggml_tensor * y = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w1), r);
@@ -14659,6 +14679,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_rms_norm2(k, n, sc, GGML_TYPE_Q8_0));
                 }
             }
+        }
+    }
+    // norm weights of k values broadcast over the rows (not fused), x a view of longer rows, rows in channels
+    for (bool sc : { false, true }) {
+        for (int64_t k : {32, 64, 256}) {
+            for (int w_bc : {1, 2}) {
+                test_cases.emplace_back(new test_rms_norm2(k, 2*k, sc, GGML_TYPE_COUNT, w_bc, 1));
+                test_cases.emplace_back(new test_rms_norm2(k, 2*k, sc, GGML_TYPE_COUNT, w_bc, 4));
+            }
+        }
+        for (int64_t k : {64, 2560, 5376}) {
+            test_cases.emplace_back(new test_rms_norm2(k, 7, sc, GGML_TYPE_COUNT, 0, 1, true));
+            test_cases.emplace_back(new test_rms_norm2(k, 4, sc, GGML_TYPE_Q8_0,  0, 1, true));
+            test_cases.emplace_back(new test_rms_norm2(k, 3, sc, GGML_TYPE_COUNT, 0, 1, false, 2));
+            test_cases.emplace_back(new test_rms_norm2(k, 2, sc, GGML_TYPE_Q8_0,  0, 1, false, 3));
         }
     }
 
