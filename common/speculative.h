@@ -29,6 +29,11 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
+// the drafters only read the target features of the last n positions of a prompt, -1 if they may read all of them.
+// a target batch whose prompt rows all lie before the last n positions of their prompts need not extract its
+// features (llama_set_embeddings_layer_inp_skip) and need not be passed to common_speculative_process()
+int32_t common_speculative_n_prompt_tail(const common_speculative * spec);
+
 // validate and resolve the unconditional synthetic acceptance rates
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
 

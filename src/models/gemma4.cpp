@@ -226,14 +226,21 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
                         !cparams.embeddings;
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
-        prune_shared = !cparams.embeddings_layer_inp[il];
+        prune_shared = !cparams.layer_inp_extract(il);
+    }
+
+    // when every token is an output (decode, verify batches) the pruning keeps all rows in order: no get_rows and no
+    // copies of the masks; graph reuse compares n_outputs, so such a graph is not reused for other batches
+    const bool all_outputs = prune_shared && n_outputs == n_tokens;
+    if (all_outputs) {
+        prune_shared = false;
     }
 
     int64_t n_rows = n_tokens;
 
     ggml_tensor * inp_prune_ids = nullptr;
     ggml_tensor * inp_prune_keep = nullptr;
-    ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
+    ggml_tensor * inp_out_ids = prune_shared || all_outputs ? nullptr : build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
         if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {

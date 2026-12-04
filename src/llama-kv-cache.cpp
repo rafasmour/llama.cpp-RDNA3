@@ -2198,6 +2198,29 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_cell_pos(ggml_tensor * cell_pos, ggml_tensor * token_pos, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(cell_pos->type == GGML_TYPE_F32 && token_pos->type == GGML_TYPE_F32);
+
+    const int64_t n_kv     = cell_pos->ne[0];
+    const int64_t n_stream = cell_pos->ne[2];
+    const int64_t n_tps    = token_pos->ne[1];
+    GGML_ASSERT(token_pos->ne[2] == n_stream && n_tps*n_stream == ubatch->n_tokens);
+
+    std::vector<float> kpos(n_kv*n_stream);
+    std::vector<float> qpos(ubatch->n_tokens);
+    for (int64_t s = 0; s < n_stream; ++s) {
+        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[s*n_tps][0]));
+        for (int64_t j = 0; j < n_kv; ++j) {
+            kpos[s*n_kv + j] = cells.is_empty(j) ? INFINITY : float(cells.pos_get(j));
+        }
+    }
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        qpos[i] = float(ubatch->pos[i]);
+    }
+    ggml_backend_tensor_set(cell_pos,  kpos.data(), 0, ggml_nbytes(cell_pos));
+    ggml_backend_tensor_set(token_pos, qpos.data(), 0, ggml_nbytes(token_pos));
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -3308,6 +3331,10 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_cell_pos(ggml_tensor * cell_pos, ggml_tensor * token_pos, const llama_ubatch * ubatch) const {
+    kv->set_input_cell_pos(cell_pos, token_pos, ubatch);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

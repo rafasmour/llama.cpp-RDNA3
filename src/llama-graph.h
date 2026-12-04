@@ -831,6 +831,11 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // with causal attention the distances are computed in the graph from these positions (F32), see set_input_cell_pos()
+    ggml_tensor * self_cell_pos      = nullptr; // [n_kv,     1, n_stream]
+    ggml_tensor * self_cell_pos_swa  = nullptr; // [n_kv_swa, 1, n_stream]
+    ggml_tensor * self_token_pos     = nullptr; // [1, n_tps, n_stream]
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -981,6 +986,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.embeddings_layer_inp_skip == other.cparams.embeddings_layer_inp_skip &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&

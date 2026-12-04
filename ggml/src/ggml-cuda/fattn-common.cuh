@@ -10,6 +10,9 @@
 #include <cstdint>
 
 #define FATTN_KQ_STRIDE       256
+
+// with an indexed bias the mma kernel (RDNA3) takes the batches of more Q columns than this, the tile kernel the others
+#define GGML_CUDA_FATTN_MMA_BIAS_MIN_COLS 16
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 
@@ -1653,7 +1656,7 @@ void launch_fattn(
         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
 
-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+        auto should_use_stream_k = [prefer_whole_tiles, scan_mask, use_sparse, ntiles_KV, n_kv, Q](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
 
@@ -1665,6 +1668,12 @@ void launch_fattn(
             }
             if (amd_wmma_available(cc) && DKQ == 64) {
                 return true; // TODO better configuration
+            }
+            // RDNA3: whole tiles leave the last wave partly idle, stream-k splits the KV tiles evenly over all blocks.
+            // The KV tiles that the mask scan skips are not part of the split: with a causal mask on average Q->ne[1]/2 of the n_kv columns, more with several sequences.
+            if (GGML_CUDA_CC_IS_RDNA3_0(cc) && ntiles_KV >= 8 && !use_sparse &&
+                    (!scan_mask || (Q->ne[3] == 1 && 100*Q->ne[1] < 2*n_kv*(100 - tiles_efficiency_percent)))) {
+                return true;
             }
             return tiles_efficiency_percent < 75;
         };

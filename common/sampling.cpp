@@ -175,6 +175,14 @@ size_t common_sampler_n_preselect(const common_params_sampling & params, size_t 
 
     size_t n_changed = params.logit_bias.size() + n_suppress;
 
+    // a greedy chain (see common_sampler_init) picks the largest logit, so it needs no other candidate
+    // as long as the samplers before it keep the largest one
+    const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+        params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f;
+
+    // with a greedy chain, the candidates that a top-k sampler keeps (0: no top-k sampler)
+    size_t n_top_k = 0;
+
     for (const auto & cnstr : params.samplers) {
         switch (cnstr) {
             case COMMON_SAMPLER_TYPE_PENALTIES:
@@ -192,18 +200,43 @@ size_t common_sampler_n_preselect(const common_params_sampling & params, size_t 
                 }
                 break;
             case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
-                if (params.top_n_sigma > 0.0f) {
+                if (params.top_n_sigma > 0.0f && !greedy) {
                     return 0;
                 }
                 break;
             case COMMON_SAMPLER_TYPE_TOP_K:
-                return params.top_k > 0 ? params.top_k + n_changed : 0;
+                if (params.top_k > 0) {
+                    if (!greedy) {
+                        return params.top_k + n_changed;
+                    }
+                    n_top_k = params.top_k + n_changed;
+                } else if (!greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (!greedy) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (!greedy || params.typ_p < 1.0f) {
+                    return n_top_k; // can drop the largest logit
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (!greedy || (params.xtc_probability > 0.0f && params.xtc_threshold <= 0.5f)) {
+                    return n_top_k; // can drop the largest logits
+                }
+                break;
             default:
-                return 0;
+                return n_top_k;
         }
     }
 
-    return 0;
+    return greedy ? 1 + n_changed : 0;
 }
 
 struct common_sampler {
@@ -1034,12 +1067,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
 
+    // q of the draft by token id, for the residual over the whole candidate array (zero outside q)
+    static thread_local std::vector<float> q_dense;
+    q_dense.resize(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), 0.0f);
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        // leaves the target distribution in the candidate array
+        // leaves the target distribution in the candidate array, the order of the candidates does not matter
         const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
 
-        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
         const auto & q     = draft_q[i];
 
         const bool masked = !grammar_first && grammar_should_apply(gsmpl);
@@ -1086,13 +1123,23 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         }
 
         // rejected: tokens outside q's support keep all of p
+        for (const auto & e : q) {
+            if (e.id >= 0 && (size_t) e.id < q_dense.size()) {
+                q_dense[e.id] = e.p;
+            }
+        }
         residual.clear();
         float sum = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const float r = p_of(k) - q_dense[cur_p->data[k].id];
             if (r > 0.0f) {
                 residual.push_back({ cur_p->data[k].id, 0.0f, r });
                 sum += r;
+            }
+        }
+        for (const auto & e : q) {
+            if (e.id >= 0 && (size_t) e.id < q_dense.size()) {
+                q_dense[e.id] = 0.0f;
             }
         }
 

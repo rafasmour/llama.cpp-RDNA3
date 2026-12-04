@@ -22,6 +22,11 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      const ggml_tensor *         q8_1_src1 = nullptr,
                                      ggml_tensor *               scale_tensor = nullptr);
 
+// rms_norm*w1 + r [*scale] -> rms_norm*w2 in one kernel (two norms in a row): writes the residual (add or scale node) and mul2.
+// Returns false (nothing launched) when the shapes are not supported.
+bool ggml_cuda_op_rms_norm2(ggml_backend_cuda_context & ctx, const ggml_tensor * norm1, const ggml_tensor * mul1, const ggml_tensor * add,
+                            const ggml_tensor * scale, const ggml_tensor * norm2, ggml_tensor * mul2, const ggml_tensor * q8_1_src1 = nullptr);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
