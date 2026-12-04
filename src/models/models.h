@@ -3184,6 +3184,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // constants every QSA layer reads, they depend on n_tokens and n_kv only: built once per graph, on the first use
+        ggml_tensor * qsa_pzero   = nullptr; // [indexer_head_size, n_tokens] zeros, the pooled half of the fresh cache rows
+        ggml_tensor * qsa_weights = nullptr; // [indexer_n_head, n_tokens] the head weights of the indexer
+        ggml_tensor * qsa_keep    = nullptr; // [n_kv] zeros, the input of the fused top-k mask
+
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
