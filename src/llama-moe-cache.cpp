@@ -181,6 +181,20 @@ struct moe_cache_lru {
         int32_t slot;
     };
 
+    // give an empty slot to expert e of layer il, no eviction
+    // slots are never emptied and victim() takes the empty slot at the head of list 0, so the empty slots are the head of list 0
+    int32_t fill_empty(int32_t il, int32_t e) {
+        const int32_t s = head[0];
+        GGML_ASSERT(n_filled < n_slots && s >= 0 && key_of[s] < 0);
+        const int32_t key = make_key(il, e);
+        use(il, key);
+        key_of[s] = key;
+        slot_map[il][e] = s;
+        n_filled++;
+        move(s, class_of(key));
+        return s;
+    }
+
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
@@ -385,6 +399,7 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+    stats stats_fill;  // experts uploaded to empty slots by large batches
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -395,6 +410,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+    std::vector<int32_t> fill_order;
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -862,6 +878,83 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    // upload the experts of fills from the host experts of layer l to their slots, consecutive experts going to consecutive slots are uploaded together
+    // returns the bytes uploaded
+    size_t upload(ggml_backend_t backend, const layer & l, const group & g, const std::vector<moe_cache_lru::fill> & fills) const {
+        size_t bytes = 0;
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            const ggml_tensor * w    = l.experts[ip];
+            ggml_tensor       * bank = g.banks[ip];
+            const size_t expert_size = w->nb[2];
+            for (size_t i = 0; i < fills.size();) {
+                size_t n = 1;
+                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                    n++;
+                }
+                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                bytes += n*expert_size;
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        const size_t scale_size = rows*sizeof(float);
+                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                        bytes += n*scale_size;
+                    }
+                }
+                i += n;
+            }
+        }
+        return bytes;
+    }
+
+    // large batches do not evict, but they put the experts they use most in the empty slots, e.g. after the model is loaded
+    // all expert tensors of the layer are uploaded at once, so the copies of the other tensors of the layer read them from the cache
+    void fill_experts(ggml_backend_t backend, const ggml_tensor * w, const int32_t * counts, int64_t n_expert) {
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return;
+        }
+        const int32_t il = it->second.il;
+        const layer & l = layers[il];
+        group & g = groups[l.ig];
+        int32_t * slots = g.lru.slot_map[il];
+        if (backend != devices[g.id].backend || slots == nullptr || g.lru.n_filled >= g.n_slots) {
+            return;
+        }
+        GGML_ASSERT(n_expert == g.lru.n_expert);
+
+        // each layer gets its share of the slots, so that the first layers of a batch do not take all of them
+        const int32_t share = g.n_slots/(int32_t) g.layers.size();
+        int32_t n_held = 0;
+        fill_order.clear();
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (slots[e] < g.n_slots) {
+                n_held++;
+            } else if (counts[e] > 0) {
+                fill_order.push_back(e);
+            }
+        }
+        const int32_t n_fill = std::min({ share - n_held, g.n_slots - g.lru.n_filled, (int32_t) fill_order.size() });
+        if (n_fill <= 0) {
+            return;
+        }
+
+        // the most used experts, then in expert order: the empty slots are taken in order, so consecutive experts are uploaded together
+        std::partial_sort(fill_order.begin(), fill_order.begin() + n_fill, fill_order.end(), [&](int32_t a, int32_t b) {
+            return counts[a] != counts[b] ? counts[a] > counts[b] : a < b;
+        });
+        fill_order.resize(n_fill);
+        std::sort(fill_order.begin(), fill_order.end());
+
+        fills.clear();
+        for (int32_t e : fill_order) {
+            fills.push_back({ e, g.lru.fill_empty(il, e) });
+        }
+
+        stats_fill.misses += fills.size();
+        stats_fill.bytes  += upload(backend, l, g, fills);
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -933,30 +1026,8 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
-        size_t bytes = 0;
-        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-            const ggml_tensor * w    = l.experts[ip];
-            ggml_tensor       * bank = g.banks[ip];
-            const size_t expert_size = w->nb[2];
-            for (size_t i = 0; i < fills.size();) {
-                size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                    n++;
-                }
-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
-                bytes += n*expert_size;
-                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
-                        const int64_t rows = g.scale_rows[ip][k];
-                        const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
-                        bytes += n*scale_size;
-                    }
-                }
-                i += n;
-            }
-        }
+        // upload the missing experts
+        const size_t bytes = upload(backend, l, g, fills);
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -983,6 +1054,9 @@ struct llama_moe_cache::impl {
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+        }
+        if (stats_fill.misses > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts uploaded to empty slots, %.2f MiB\n", stats_fill.misses, stats_fill.bytes/1024.0/1024.0);
         }
     }
 };
@@ -1085,6 +1159,10 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+void llama_moe_cache::fill_experts(ggml_backend_t backend, const ggml_tensor * w, const int32_t * counts, int64_t n_expert) {
+    pimpl->fill_experts(backend, w, counts, n_expert);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
