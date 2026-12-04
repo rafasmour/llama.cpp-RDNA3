@@ -113,6 +113,21 @@ for type_k in TYPES_KV_TILE_MMA:
                             ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v,
                             type_k=type_k, type_v=type_v))
 
+# RDNA3: q8_0/q4_0 K/V dequantized while loading the tiles for speculative verify batches (fattn.cu, ggml_cuda_fattn_use_direct_mma).
+# Only built for HIP. Head size 512 with 8 Q heads per K/V head (Gemma 4 global layers), 32 columns: the only head size 512
+# configuration of the RDNA3 mma kernel. Head size 256 is not built: with 16 or 32 columns its configuration keeps Q in registers and spills.
+TYPE_PAIRS_DIRECT_KV = [("GGML_TYPE_Q8_0", "GGML_TYPE_Q8_0"), ("GGML_TYPE_Q4_0", "GGML_TYPE_Q4_0"), ("GGML_TYPE_Q8_0", "GGML_TYPE_Q4_0")]
+CASES_DIRECT_KV = [(512, 4, 8)] # head size, ncols1, ncols2
+
+for type_k, type_v in TYPE_PAIRS_DIRECT_KV:
+    for head_size, ncols1, ncols2 in CASES_DIRECT_KV:
+        with open(f"fattn-mma-f16-instance-{get_short_name(type_k)}-{get_short_name(type_v)}-ncols1_{ncols1}-ncols2_{ncols2}.cu", "w") as f:
+            f.write(SOURCE_FATTN_MMA_START)
+            f.write("#if defined(GGML_USE_HIP)\n")
+            f.write(SOURCE_FATTN_MMA_CASE.format(
+                ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size, head_size_v=head_size, type_k=type_k, type_v=type_v))
+            f.write("#endif // defined(GGML_USE_HIP)\n")
+
 for type in TYPES_MMQ:
     with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
         f.write(SOURCE_MMQ.format(type=type))

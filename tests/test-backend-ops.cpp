@@ -16677,6 +16677,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {nr2, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
 
+    // fa-verify-direct-mma: speculative verify batches (2-8 tokens) with q8_0/q4_0 K/V, head sizes 256 and 512, 2-8 Q heads per K/V head,
+    // layout of the KV cache. On RDNA3 with GGML_CUDA_FA_DIRECT_MMA=1 the MMA kernel dequantizing K/V while loading the tiles takes the
+    // cases with enough columns (head size 512 with gqa 8 and nb >= 3), the others check that the fallbacks still match.
+    // kv is a multiple of 256 (the kernel needs a padded KV cache), 33000 only checks that an unpadded cache still works.
+    for (std::pair<ggml_type, ggml_type> type_KV : { std::make_pair(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0), std::make_pair(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0),
+                                                      std::make_pair(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0) }) {
+        for (int hs : { 256, 512 }) {
+            for (int gqa : { 2, 4, 8 }) {
+                for (int kv : { 4096, 33000, 33024 }) {
+                    if (kv == 33000 && gqa != 8) continue;
+                    for (int nb : { 2, 3, 4, 5, 6, 7, 8 }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                            type_KV.first, type_KV.second, {0, 2, 1, 3}, true, hs == 512 && type_KV.first == type_KV.second));
+                    }
+                }
+            }
+        }
+    }
+
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
             if (hsk != 96 && hsk != 192 && hsk != 320 && hsk != 576 && hsk != hsv) continue;
@@ -17984,6 +18003,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, { 8, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,     0));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, 49152, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,  2048));
+
+    // fa-verify-direct-mma: verify batches at depth with q8_0/q4_0 K/V (Gemma 4 global layers, head size 512, GQA 8)
+    for (std::pair<ggml_type, ggml_type> type_KV : { std::make_pair(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0), std::make_pair(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0),
+                                                      std::make_pair(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0) }) {
+        for (int64_t kv : {32768, 98304}) {
+            for (int64_t nb : {3, 4, 7}) {
+                test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                    type_KV.first, type_KV.second, {0, 2, 1, 3}, true, type_KV.first == type_KV.second));
+            }
+        }
+    }
 
     // GLM 4.7 Flash gqa20
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, 8192, 32, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
