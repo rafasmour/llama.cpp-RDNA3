@@ -15881,6 +15881,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // prompt batches with a KV cache longer than the batch, head sizes and GQA ratios of current models:
+    // with stream-k one block works on parts of several output tiles
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1536,  512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1536,  512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {8, 1}, 1536,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, true, true));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 2560, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16,  {0, 2, 1, 3}));
+
     // head size 256, single-token decode, GQA 2 and 6: the tile kernel with 2 Q columns per block
     for (int nr2 : { 2, 6, }) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {nr2, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -17120,6 +17129,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t nq : {256, 512, 1024, 2048}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     }
+    // prompt batches after 32k tokens: GQA 6 (Qwen3.8 27B), head size 512 with GQA 8 and V a view of K (Gemma 4 31B global layers), GQA 4 (Nemotron 3.5 Bolt E4B global layers)
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 32768 +  512,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 4, {8, 1}, 32768 +  512,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {4, 1}, 32768 + 1024, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16,  GGML_TYPE_F16,  {0, 2, 1, 3}, false));
     for (int64_t nq : {512, 1024}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 4096, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     }
