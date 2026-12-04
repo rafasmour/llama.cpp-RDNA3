@@ -10406,6 +10406,119 @@ struct test_fwht_set_rows : public test_case {
     }
 };
 
+// --- w2 rotation-fold: the Q of a rotated KV cache ---
+// RMS_NORM, MUL, ROPE, RESHAPE, MUL_MAT (Hadamard hint), RESHAPE as build_attn builds the Q before the attention
+// (store_k: the K chain, which ends in a SET_ROWS into a quantized cache and is left to the K store fusions).
+// Backends may run the chain as one kernel.
+struct test_rope_fwht : public test_case {
+    const int64_t head_dim;
+    const int64_t n_head;
+    const int64_t n_tokens;
+    const int     mode;
+    const int64_t n_dims;   // rotated dims of the rope, 0: the whole head
+    const bool    ff;       // frequency factors
+    const bool    store_k;
+
+    test_rope_fwht(int64_t head_dim, int64_t n_head, int64_t n_tokens, int mode = GGML_ROPE_TYPE_NEOX, int64_t n_dims = 0,
+            bool ff = false, bool store_k = false)
+        : head_dim(head_dim), n_head(n_head), n_tokens(n_tokens), mode(mode), n_dims(n_dims), ff(ff), store_k(store_k) {}
+
+    std::string vars() override {
+        return VARS_TO_STR7(head_dim, n_head, n_tokens, mode, n_dims, ff, store_k);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROPE_FWHT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // the reference multiplies by the matrix, the backend may use the fast transform; large rope angles differ between the trig functions
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_dim, head_dim);
+        ggml_set_name(rot, "rot");
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_head, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_set_name(w, "w");
+        const bool is_mrope = mode & GGML_ROPE_TYPE_MROPE;
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens * (is_mrope ? 4 : 1));
+        ggml_set_name(pos, "pos");
+        const int nd = n_dims > 0 ? (int) n_dims : (int) head_dim;
+        ggml_tensor * freq = ff ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nd/2) : nullptr;
+        if (freq) {
+            ggml_set_name(freq, "freq");
+        }
+
+        ggml_tensor * a = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+        if (is_mrope) {
+            const int pairs = nd / 2;
+            int sections[4] = { pairs - 2 * (pairs / 3), pairs / 3, pairs / 3, 0 };
+            a = ggml_rope_multi(ctx, a, pos, freq, nd, sections, mode, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        } else {
+            a = ggml_rope_ext(ctx, a, pos, freq, nd, mode, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        }
+
+        ggml_tensor * r = ggml_reshape_2d(ctx, a, head_dim, n_head*n_tokens);
+        r = ggml_mul_mat(ctx, rot, r);
+        ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+        r = ggml_reshape_4d(ctx, r, head_dim, n_head, n_tokens, 1);
+
+        ggml_tensor * out;
+        if (store_k) {
+            const int64_t n_cache = 96;
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, head_dim*n_head, n_cache);
+            ggml_set_name(cache, "cache");
+            ggml_tensor * idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+            ggml_set_name(idxs, "idxs");
+            ggml_tensor * rows = ggml_view_2d(ctx, r, head_dim*n_head, n_tokens, r->nb[2], 0);
+            out = ggml_set_rows(ctx, cache, rows, idxs);
+        } else {
+            // the attention reads the rotated Q
+            out = ggml_scale(ctx, r, 1.5f);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "rot") == 0) {
+                const int64_t n = t->ne[0];
+                std::vector<float> data(n*n);
+                const float scale = 1.0f/sqrtf((float) n);
+                for (int64_t r = 0; r < n; r++) {
+                    for (int64_t i = 0; i < n; i++) {
+                        data[r*n + i] = __builtin_popcountll((uint64_t) (r & i)) % 2 == 0 ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (t->type == GGML_TYPE_I64) {
+                init_set_rows_row_ids(t, 96);
+            } else if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = rand() % 512;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "freq") == 0) {
+                init_tensor_uniform(t, 0.9f, 1.1f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+// --- end w2 rotation-fold ---
+
 struct test_rms_norm_mul_mat : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -15474,6 +15587,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_fwht_set_rows(t, GGML_TYPE_I32, 64, 256, 2, 3, 16, true));
     }
 
+    // --- w2 rotation-fold: Q norm + rope + Hadamard rotation of a rotated cache (Gemma 4 256 / 512, Qwen 3.x / 4 256, 128 heads) ---
+    for (int mode : { GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_IMROPE }) {
+        for (int64_t d : { 128, 256, 512 }) {
+            for (int64_t n_tokens : { 1, 3, 512 }) {
+                test_cases.emplace_back(new test_rope_fwht(d, d == 512 ? 4 : 8, n_tokens, mode));
+            }
+        }
+    }
+    // frequency factors (Gemma 4 full layers), partial rope (Qwen 3.x), K chain that is stored (no fold)
+    test_cases.emplace_back(new test_rope_fwht(512, 4, 1, GGML_ROPE_TYPE_NEOX, 0, true));
+    test_cases.emplace_back(new test_rope_fwht(512, 4, 7, GGML_ROPE_TYPE_NEOX, 0, true));
+    test_cases.emplace_back(new test_rope_fwht(256, 8, 3, GGML_ROPE_TYPE_NEOX, 64));
+    test_cases.emplace_back(new test_rope_fwht(256, 8, 1, GGML_ROPE_TYPE_IMROPE, 64));
+    test_cases.emplace_back(new test_rope_fwht(256, 4, 3, GGML_ROPE_TYPE_NEOX, 0, false, true));
+    test_cases.emplace_back(new test_rope_fwht(512, 2, 1, GGML_ROPE_TYPE_NEOX, 0, true, true));
+    // --- end w2 rotation-fold ---
+
     // norm of a layer input followed by quantized mat-vecs: row lengths with and without padding of the q8_1 copy,
     // every block size of the vectorized norm kernel, mat-vec (<= 8 tokens) and mat-mul
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
@@ -17815,6 +17945,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 GGML_OP_POOL_MAX, GGML_TYPE_F32, {n_ps, 4, n_tokens, 1}, 128, 1, 128, 1, 0, 0));
         }
     }
+
+    // --- w2 rotation-fold: Q norm + rope + Hadamard rotation (op_desc ROPE_FWHT), Gemma 4 / Qwen 3.x / Qwen 4 head sizes ---
+    for (int mode : { GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_NORMAL }) {
+        for (int64_t d : { 128, 256, 512 }) {
+            const int64_t n_head = 32;
+            for (int64_t n_tokens : { 1, 3, 512 }) {
+                test_cases.emplace_back(new test_rope_fwht(d, n_head, n_tokens, mode));
+            }
+        }
+    }
+    // --- end w2 rotation-fold ---
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {
