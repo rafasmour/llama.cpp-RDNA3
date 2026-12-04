@@ -785,12 +785,19 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#ifndef GCN
+#if !defined(GCN) && !defined(RDNA3_0)
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // !defined(GCN) && !defined(RDNA3_0)
+#if defined(RDNA3_0)
+    // the D512 sparse variants spill (256 VGPRs, ~1.2 kB of scratch per thread), RDNA3 uses D256 only
+    if constexpr (use_sparse && DKQ != 256) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // defined(RDNA3_0)
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
@@ -1164,13 +1171,28 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     constexpr size_t nbytes_shared = 0;
 
 #ifdef GGML_USE_HIP
-    if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && !bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
+    // Quantized K/V (direct dequantization while loading, RDNA3 only) are compiled for D256 with ncols2 2/4/8.
+    constexpr bool kv_quant_direct = (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) ||
+                                     (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) ||
+                                     (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q4_0);
+    constexpr bool sparse_kv_type = (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) ||
+        (kv_quant_direct && DKQ == 256 && DV == 256 && (ncols2 == 2 || ncols2 == 4 || ncols2 == 8));
+    if constexpr (sparse_kv_type && !bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols2, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols2, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
+            // quantized K/V are read in place, no f16 conversion
+            constexpr bool need_f16 = !kv_quant_direct;
+            if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+                constexpr ggml_cuda_fattn_sparse_rdna3_path log_path =
+                    type_K == GGML_TYPE_F16  ? GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_F16 :
+                    type_V == GGML_TYPE_Q4_0 ? (type_K == GGML_TYPE_Q8_0 ? GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_Q8_0_Q4_0 : GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_Q4_0) :
+                                               GGML_CUDA_FATTN_SPARSE_RDNA3_TILE_Q8_0;
+                ggml_cuda_fattn_sparse_rdna3_log_once(log_path, dst);
+            }
             launch_fattn<DV, 1, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16, need_f16, false, true, warp_size);
             return;
         }
     }
