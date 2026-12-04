@@ -3420,6 +3420,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             rm_stdq = 2;
             rm_kq = 4;
             rm_stdq_int = 4;
+        } else if (device->architecture == AMD_RDNA3) {
+            // one row per workgroup is faster for the K-quant mat-vec, the I-quants keep four rows
+            rm_kq = 1;
         }
     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
@@ -3434,7 +3437,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         return is_rdna3_or_4 ? 4u : rows;
     };
-    uint32_t rm_iq = 2 * rm_kq;
+    uint32_t rm_iq = device->architecture == AMD_RDNA3 ? 4 : 2 * rm_kq;
 
     const bool use_subgroups = device->subgroup_arithmetic;
     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
