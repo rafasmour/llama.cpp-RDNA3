@@ -7974,8 +7974,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     uint32_t fusion_flags = 0;
 
+    // MUL_MAT_RESHAPE_ADD: the bias is added to a reshape of the result
+    const bool reshape_add = ctx->num_additional_fused_ops == 2 && cgraph->nodes[node_idx + 1]->op == GGML_OP_RESHAPE;
+
     vk_subbuffer d_F0 = d_D;
-    if (ctx->num_additional_fused_ops > 0) {
+    if (reshape_add) {
+        d_F0 = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + 2]->src[1]);
+        fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
+    } else if (ctx->num_additional_fused_ops > 0) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 1];
         const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
 
@@ -7984,7 +7990,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops == 2) {
+    if (ctx->num_additional_fused_ops == 2 && !reshape_add) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 2];
         const ggml_tensor * bias = add->src[0] == cgraph->nodes[node_idx + 1] ? add->src[1] : add->src[0];
 
@@ -8509,6 +8515,27 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+static bool ggml_vk_mul_mat_needs_split(const vk_device & device, const ggml_tensor * dst) {
+    return dst->ne[2] == 1 && dst->ne[3] == 1 && ggml_nbytes(dst->src[0]) > device->properties.limits.maxStorageBufferRange;
+}
+
+static bool ggml_vk_use_mul_mat_vec_p021(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    return src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 &&
+           ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
+           src0->nb[0] <= src0->nb[2] &&
+           src0->nb[2] <= src0->nb[1] &&
+           src0->nb[1] <= src0->nb[3] &&
+           src1->nb[0] <= src1->nb[2] &&
+           src1->nb[2] <= src1->nb[1] &&
+           src1->nb[1] <= src1->nb[3] &&
+           src0->ne[3] == 1 &&
+           src1->ne[3] == 1 &&
+           src0->ne[1] <= device->properties.limits.maxComputeWorkGroupCount[1] &&
+           src1->ne[2] <= device->properties.limits.maxComputeWorkGroupCount[2];
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -8521,9 +8548,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     // where the M dimension is very large.
     // Split_k doesn't work with M splitting.
     // This only supports batchsize == 1.
-    const size_t nbytes = ggml_nbytes(src0);
-    const bool needs_split = dst->ne[2] == 1 && dst->ne[3] == 1 && nbytes > ctx->device->properties.limits.maxStorageBufferRange;
-    if (needs_split) {
+    if (ggml_vk_mul_mat_needs_split(ctx->device, dst)) {
         // Choose the number of rows that can fit (and divide by two, to allow for any additional offsets)
         const uint32_t M_split = ctx->device->properties.limits.maxStorageBufferRange / (2 * src0->nb[1]);
         uint32_t m_offset = 0;
@@ -8546,18 +8571,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         }
     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
         ggml_vk_fwht(ctx, subctx, src1, dst);
-    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
-        // detect 0213 permutation, and batch size of 1
-        src0->nb[0] <= src0->nb[2] &&
-        src0->nb[2] <= src0->nb[1] &&
-        src0->nb[1] <= src0->nb[3] &&
-        src1->nb[0] <= src1->nb[2] &&
-        src1->nb[2] <= src1->nb[1] &&
-        src1->nb[1] <= src1->nb[3] &&
-        src0->ne[3] == 1 &&
-        src1->ne[3] == 1 &&
-        src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
-        src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
+    } else if (ggml_vk_use_mul_mat_vec_p021(ctx->device, dst)) {
         ggml_vk_mul_mat_vec_p021_f16_f32(ctx, subctx, cgraph, node_idx);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && dst->ne[1] == 1 &&
                !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && src0->ne[3] == src1->ne[3] &&
@@ -12793,7 +12807,10 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     ggml_tensor * dst;
     const ggml_tensor * src1;
 
-    if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
+    if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
+        dst = cgraph->nodes[node_idx + 1];
+        src1 = src0;
+    } else if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         dst = mul;
         src1 = mul->src[0] == rms ? mul->src[1] : mul->src[0];
@@ -12804,6 +12821,9 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
 
     const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) : 0;
     vk_op_binary_push_constants bin = ggml_vk_rms_norm_push_constants(src0, src1, dst, op_params[0], num_partials);
+    if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
+        bin.param2 = ggml_get_op_params_f32(dst, 0);
+    }
 
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
         ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
@@ -12887,7 +12907,8 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                 ggml_vk_subbuffer(ctx, buf[6], offset[6]),
             }, pc, elements);
     } else {
-        GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
+        GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_SCALE ||
+                    ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
         ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
     }
 
@@ -15518,6 +15539,45 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
            ggml_are_same_shape(scale_in->src[0], scale_out);
 }
 
+static bool ggml_vk_mul_mat_add_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * mul, const ggml_tensor * add) {
+    const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
+
+    // mat-vec only
+    if (ggml_nrows(mul) != 1) {
+        return false;
+    }
+    // shaders assume the types match
+    if (mul->type != bias->type) {
+        return false;
+    }
+    // shaders reuse the D shape for bias
+    if (!ggml_are_same_shape(mul, bias) ||
+        !ggml_are_same_stride(mul, bias)) {
+        return false;
+    }
+    // unaligned bias isn't handled
+    if (get_misalign_bytes(ctx, bias) != 0) {
+        return false;
+    }
+    return true;
+}
+
+// MUL_MAT + RESHAPE + ADD (GDN decay gate + dt bias): MUL_MAT_ADD with the bias added to a reshape of the result
+static bool ggml_vk_can_fuse_mul_mat_reshape_add(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * reshape = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * add = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * bias = add->src[1];
+
+    // only the plain mat-vec path handles the reshape; a weight scale (src[2]) would need the bias slot
+    if (ggml_nrows(mul) != 1 || !ggml_is_contiguous(mul->src[0]) || mul->src[2] != nullptr ||
+        ggml_vk_mul_mat_needs_split(ctx->device, mul) || ggml_vk_use_mul_mat_vec_p021(ctx->device, mul)) {
+        return false;
+    }
+    // the bias can't be the elided result
+    return bias != mul && bias != reshape && ggml_vk_mul_mat_add_ok(ctx, reshape, add);
+}
+
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
@@ -15607,42 +15667,19 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         }
     }
 
-    auto const &mm_add_ok = [&](const ggml_tensor *mul, const ggml_tensor *add) {
-        const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
-
-        // mat-vec only
-        if (ggml_nrows(mul) != 1) {
-            return false;
-        }
-        // shaders assume the types match
-        if (mul->type != bias->type) {
-            return false;
-        }
-        // shaders reuse the D shape for bias
-        if (!ggml_are_same_shape(mul, bias) ||
-            !ggml_are_same_stride(mul, bias)) {
-            return false;
-        }
-        // unaligned bias isn't handled
-        if (get_misalign_bytes(ctx, bias) != 0) {
-            return false;
-        }
-        return true;
-    };
-
     if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_ADD) {
         // additional constraints specific to this fusion
         const ggml_tensor *mul = cgraph->nodes[node_idx];
         const ggml_tensor *add = cgraph->nodes[node_idx + 1];
 
-        if (!mm_add_ok(mul, add)) {
+        if (!ggml_vk_mul_mat_add_ok(ctx, mul, add)) {
             return false;
         }
         if (ops.size() == 3) {
             if (ops.begin()[2] != GGML_OP_ADD) {
                 return false;
             }
-            if (!mm_add_ok(add, cgraph->nodes[node_idx + 2])) {
+            if (!ggml_vk_mul_mat_add_ok(ctx, add, cgraph->nodes[node_idx + 2])) {
                 return false;
             }
         }
@@ -16439,6 +16476,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, mul_mat_reshape_add_pattern, { i + 2 }) &&
+                       ggml_check_edges(cgraph, i, mul_mat_reshape_add_edges) &&
+                       ggml_vk_can_fuse_mul_mat_reshape_add(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                fusion_string = "MUL_MAT_RESHAPE_ADD";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
+                op_srcs_fused_elementwise[2] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
@@ -16511,6 +16556,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_VIEW_SET_ROWS;
                 fusion_string = "RMS_NORM_VIEW_SET_ROWS";
                 std::fill_n(op_srcs_fused_elementwise, 3, false);
+            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }) &&
+                       ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f) {
+                // the norm applies the scale (not a bias)
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_rms_norm_mode = RMS_NORM_SCALE;
+                fusion_string = "RMS_NORM_SCALE";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL;
@@ -16953,6 +17006,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rope_view_set_rows_pattern)) {
             continue;
         }
+        // only mat-vecs fuse; keeping a larger MUL_MAT out of its set costs prefill concurrency
+        if (ggml_nrows(graph->nodes[first_unused]) == 1 && keep_pattern(mul_mat_reshape_add_pattern)) {
+            continue;
+        }
         if (match_pattern(hc_post_gate_pattern, first_unused)) {
             add_pattern_alloc_deps(hc_post_gate_pattern, first_unused + (int) hc_post_gate_pattern.size() - 1);
             keep_pattern(hc_post_gate_pattern);
@@ -16999,6 +17056,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
+                (ggml_nrows(graph->nodes[j]) == 1 && match_pattern(mul_mat_reshape_add_pattern, j)) ||
                 match_pattern(hc_post_gate_pattern, j)) {
                 continue;
             }
@@ -17006,7 +17064,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             for (int c = first_unused; c < j; ++c) {
                 if (!used[c] &&
                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
-                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
+                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && (graph->nodes[j]->op == GGML_OP_MUL || graph->nodes[j]->op == GGML_OP_SCALE) && empty_or_scheduled_between(c+1, j)) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&

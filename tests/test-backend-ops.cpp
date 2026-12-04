@@ -5841,6 +5841,75 @@ struct test_ssm_conv_concat_fusion : public test_case {
     }
 };
 
+// mat-vec + reshape + bias, as the GDN decay gate projection and its dt bias
+struct test_mul_mat_reshape_add : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t k;
+    const int64_t n;
+    const bool p021;
+    const bool self_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_RESHAPE_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, m, k, n, p021, self_add);
+    }
+
+    test_mul_mat_reshape_add(ggml_type type_a = GGML_TYPE_F32, int64_t m = 32, int64_t k = 2048, int64_t n = 1, bool p021 = false, bool self_add = false)
+        : type_a(type_a), m(m), k(k), n(n), p021(p021), self_add(self_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        if (p021) {
+            // A permuted stride on a singleton dimension preserves contiguity.
+            a = ggml_view_4d(ctx, a, k, m, 1, 1, a->nb[1], a->nb[0], a->nb[3], 0);
+            b = ggml_view_4d(ctx, b, k, n, 1, 1, b->nb[1], b->nb[0], b->nb[3], 0);
+        }
+        ggml_tensor * out = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, a, b), m * n, 1, 1);
+        ggml_tensor * bias = self_add ? out : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m * n);
+        return ggml_add(ctx, out, bias);
+    }
+};
+
+// GGML_OP_RMS_NORM + GGML_OP_SCALE, as in the L2 norm of the GDN models (build_gdn_l2_norm)
+struct test_rms_norm_scale : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+    const float scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_SCALE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, eps, scale);
+    }
+
+    test_rms_norm_scale(std::array<int64_t, 4> ne = {128, 16, 1, 1}, float eps = 1e-6f, float scale = 0.25f)
+        : ne(ne), eps(eps), scale(scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(a);
+        return ggml_scale(ctx, ggml_rms_norm(ctx, a, eps), scale);
+    }
+};
+
 // GGML_OP_SSM_SCAN
 struct test_ssm_scan : public test_case {
     const ggml_type type;
@@ -16856,6 +16925,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_state_in_place(4, 32, 1, 1, 0));
     test_cases.emplace_back(new test_gated_delta_net_state_in_place(4, 64, 1, 2, 1));
     test_cases.emplace_back(new test_gated_delta_net_state_in_place(8, 32, 4, 2, 2));
+
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+        for (int64_t m : {32, 48, 256}) {
+            test_cases.emplace_back(new test_mul_mat_reshape_add(type_a, m, 2048));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_reshape_add(GGML_TYPE_F32, 32, 32, 16));
+    test_cases.emplace_back(new test_mul_mat_reshape_add(GGML_TYPE_F16, 32, 32,  1, true));
+    test_cases.emplace_back(new test_mul_mat_reshape_add(GGML_TYPE_F32, 32, 32,  1, false, true));
+
+    for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 16, 1, 1}, {128, 16, 5, 1}, {64, 4, 3, 2}, {2048, 1, 1, 1}, {4097, 2, 1, 1} }) {
+        for (float scale : {0.0883883f, 2.0f}) {
+            test_cases.emplace_back(new test_rms_norm_scale(ne, 1e-6f / ne[0], scale));
+        }
+    }
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging
