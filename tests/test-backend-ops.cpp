@@ -17458,6 +17458,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [w2 q6k-lane-waste] Q6_K mat-vec, one column: rows of 1 to 2 and of 9 to 11 superblocks (RDNA3 GGML_CUDA_MMVQ_Q6K_LANES),
+    // with the default shapes and a row count that is not a multiple of 4 next to them.
+    for (auto [rows, k] : {std::pair<int64_t, int64_t>{10240, 2560}, {2560, 2560}, {16384, 2304}, {8192, 256}, {2048, 512}, {4096, 2816}, {4099, 2560}, {10240, 3072}, {2560, 5120}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, rows, 1, k, {1, 1}, {1, 1}));
+    }
+    // fused gate/up + GLU on the same path, then the same with experts
+    for (int64_t k : {2560, 2304, 256}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, 1, 10240, k, false, 1, 1, false, false, true, false, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, 1, 512, 2560, true, 16, 8, false, false, true, false));
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -18296,6 +18307,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+
+    // [w2 q6k-lane-waste] Q6_K mat-vec, one column: rows of 1 to 2 and of 9 to 11 superblocks (RDNA3 GGML_CUDA_MMVQ_Q6K_LANES),
+    // with the default shapes and a row count that is not a multiple of 4 next to them.
+    for (auto [rows, k] : {std::pair<int64_t, int64_t>{10240, 2560}, {2560, 2560}, {16384, 2304}, {8192, 256}, {2048, 512}, {4096, 2816}, {4099, 2560}, {10240, 3072}, {2560, 5120}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, rows, 1, k, {1, 1}, {1, 1}));
+    }
+    // fused gate/up + GLU on the same path, then the same with experts
+    for (int64_t k : {2560, 2304, 256}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, 1, 10240, k, false, 1, 1, false, false, true, false, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, 1, 512, 2560, true, 16, 8, false, false, true, false));
 
     return test_cases;
 }
