@@ -1453,7 +1453,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos->buffer) {
+    if (self_cell_pos) {
+        if (self_cell_pos->buffer) {
+            attn_ctx->get_base()->set_input_cell_pos(self_cell_pos, self_token_pos, ubatch);
+        }
+    } else if (self_rel_pos->buffer) {
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
@@ -1467,7 +1471,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn);
     }
 
-    if (self_rel_pos_swa->buffer) {
+    if (self_cell_pos_swa) {
+        if (self_cell_pos_swa->buffer) {
+            attn_ctx->get_swa()->set_input_cell_pos(self_cell_pos_swa, self_token_pos, ubatch);
+        }
+    } else if (self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
     }
 
@@ -1516,6 +1524,11 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+
+    if (self_token_pos) {
+        res &= self_token_pos->ne[2] == (params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq);
+        res &= self_token_pos->ne[1]*self_token_pos->ne[2] == params.ubatch.n_tokens;
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -1646,9 +1659,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         ggml_set_output(t_h_nextn);
     }
     {
-        const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
-        for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
-            if (embeddings_layer_inp[il]) {
+        const auto & cp = params.cparams;
+        for (size_t il = 0; il < cp.embeddings_layer_inp.size() && !cp.embeddings_layer_inp_dev; ++il) {
+            if (cp.layer_inp_extract(il)) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
             }
@@ -4488,13 +4501,40 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos);
-    ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+    if (cparams.causal_attn) {
+        // the distances of n_kv x n_tokens cells are computed on the device from the positions of the cells and the tokens
+        // the bias of a future or empty cell is masked, so those clamp to bin 0 instead of the extent
+        const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+        const int64_t n_tps    = ubatch.n_tokens/n_stream;
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
-    ggml_set_input(inp->self_rel_pos_swa);
-    ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+        inp->self_token_pos = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_tps, n_stream);
+        ggml_set_input(inp->self_token_pos);
+        ggml_set_name(inp->self_token_pos, "attn_inp_token_pos");
+
+        auto distances = [&](const llama_kv_cache_context * kv, uint32_t ext, ggml_tensor *& cell_pos, const char * name) {
+            const int64_t n_kv = kv->get_n_kv();
+
+            cell_pos = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_kv, 1, n_stream);
+            ggml_set_input(cell_pos);
+            ggml_set_name(cell_pos, name);
+
+            ggml_tensor * d = ggml_sub(ctx0, ggml_repeat_4d(ctx0, inp->self_token_pos, n_kv, n_tps, n_stream, 1), cell_pos);
+            d = ggml_clamp(ctx0, d, 0.0f, float(ext));
+
+            return ggml_reshape_2d(ctx0, ggml_cast(ctx0, d, GGML_TYPE_I32), n_kv, ubatch.n_tokens);
+        };
+
+        inp->self_rel_pos     = distances(attn_ctx->get_base(), extent,     inp->self_cell_pos,     "attn_inp_cell_pos");
+        inp->self_rel_pos_swa = distances(attn_ctx->get_swa(),  extent_swa, inp->self_cell_pos_swa, "attn_inp_cell_pos_swa");
+    } else {
+        inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos);
+        ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
+
+        inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos_swa);
+        ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
+    }
 
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
@@ -4663,7 +4703,7 @@ void llm_graph_context::build_logits() const {
 }
 
 void llm_graph_context::build_layer_inp_dev() const {
-    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
+    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr || cparams.embeddings_layer_inp_skip) {
         return;
     }
 

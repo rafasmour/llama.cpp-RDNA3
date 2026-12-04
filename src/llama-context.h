@@ -124,6 +124,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
+    void set_embeddings_layer_inp_skip(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -415,12 +416,12 @@ private:
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
-        std::vector<bool>    used;
+        std::vector<int32_t> count; // [n_expert] times each expert is selected by ids
 
         void reset() {
             ids = nullptr;
             ids_data.clear();
-            used.clear();
+            count.clear();
         }
     };
 

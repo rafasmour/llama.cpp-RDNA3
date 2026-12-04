@@ -606,6 +606,9 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
 
+    // Whether layer il only attends to a window of llama_model_n_swa() positions
+    LLAMA_API bool llama_model_is_swa_layer(const struct llama_model * model, int32_t il);
+
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
 
@@ -1207,6 +1210,10 @@ extern "C" {
     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+
+    // While set, the next decodes do not extract the enabled layer inputs (they stay enabled, nothing is reallocated),
+    // so a model can skip work that only the extraction needs, e.g. a drafter that cannot see these batch rows anyway.
+    LLAMA_API void llama_set_embeddings_layer_inp_skip(struct llama_context * ctx, bool value);
 
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).

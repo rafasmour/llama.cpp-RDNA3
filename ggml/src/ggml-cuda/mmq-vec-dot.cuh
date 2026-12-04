@@ -673,6 +673,50 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(RDNA3)
+    if constexpr (type == GGML_TYPE_NVFP4) {
+        // NVFP4 has a scale per 16 values but src1 one per 32: multiply two WMMA k steps with the same src1 scale,
+        // so the int to float conversion and the src1 scale are applied once per two steps and the two src0 scales load as float2.
+        typedef tile<16, 8, int, input_layout> tile_A8;
+        typedef tile<16, 8, int, input_layout> tile_B8;
+
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
+            const int k0 = k00 + k01;
+
+            tile_A8 A[ntx];
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                load_ldmatrix(A[n], x_qs + (i0 + n*tile_C::I)*sram_stride + k0, sram_stride);
+            }
+
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+                tile_B8 B;
+                load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+
+                const int j = j0 + tile_C::get_j(0);
+                const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+
+#pragma unroll
+                for (int n = 0; n < ntx; ++n) {
+                    tile_C C0;
+                    tile_C C1;
+                    mma_half<0>(C0, A[n], B);
+                    mma_half<1>(C1, A[n], B);
+
+#pragma unroll
+                    for (int l = 0; l < tile_C::ne; ++l) {
+                        const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                        const float2 dA = *(const float2 *) (x_df + i*sram_stride + k0/4);
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += dB*(C0.x[l]*dA.x + C1.x[l]*dA.y);
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif // defined(RDNA3)
+
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 

@@ -6,6 +6,8 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "mmsm.cuh"
+#include "mmsk.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -1783,7 +1785,9 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     const int64_t T    = cur->ne[1];
     const int64_t rank = wd->ne[1];
 
-    if (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS || !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
+    // above GGML_CUDA_LOOP_CTRL_MAX_TOKENS the down projection is a small-M product with K = 2*ne
+    if ((T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS && (rank > MMSM_MAX_ROWS || 2*ne < 256)) ||
+        !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_are_same_shape(cur, msg) ||
         cur->ne[2] != 1 || cur->ne[3] != 1 || !ggml_are_same_shape(cur, dst) || !ggml_is_contiguous(dst) ||
         !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
         return 0;
@@ -2049,9 +2053,14 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
     }
+    // the past columns are usually read from the cells the state is stored to (the cache is read in place): each thread
+    // reads the past of its channel before it stores the state there, so one thread per sequence may store over it;
+    // with several threads per sequence the past is copied first
+    const bool past_in_place = kw == 1 && past->data == cell->data &&
+        past->nb[1]/sizeof(float) == (size_t) ch_s && past->nb[2]/sizeof(float) == (size_t) seq_s;
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
-            if (src && ggml_cuda_tensors_overlap(t, src)) {
+            if (src && ggml_cuda_tensors_overlap(t, src) && !(t == cell && src == past && past_in_place)) {
                 return 0;
             }
         }
@@ -2077,6 +2086,21 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.state_seq_s  = seq_s;
     args.kw           = kw;
     args.run          = cur_in_place || Ts <= 8 ? Ts : 1;
+
+    // the past of the state stored over it, read by several threads per sequence: a copy
+    ggml_cuda_pool_alloc<float> past_copy(cuda_ctx->pool());
+    if (past_in_place && ggml_cuda_tensors_overlap(cell, past)) {
+        if (Ts <= 64) {
+            args.run = Ts;
+        } else {
+            past_copy.alloc(K1*C*S);
+            CUDA_CHECK(cudaMemcpy2DAsync(past_copy.ptr, K1*C*sizeof(float), past->data, past->nb[2], K1*C*sizeof(float), S,
+                                         cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+            args.past    = past_copy.ptr;
+            args.past_s1 = K1;
+            args.past_s2 = K1*C;
+        }
+    }
     args.C            = C;
     args.K            = K;
     args.Ts           = Ts;
@@ -2088,8 +2112,41 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     return n - 1;
 }
 
+// the relative-position bias of Inkling 2: MUL_MAT with a short shared dimension -> [RESHAPE of the offsets] -> SUB of one offset per column
+static int ggml_cuda_try_fuse_mmsk_sub(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (!ggml_cuda_should_use_mmsk(mm->src[0], mm->src[1], mm) || ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1)) {
+        return 0;
+    }
+    int k = i + 1;
+    if (k < cgraph->n_nodes && cgraph->nodes[k]->op == GGML_OP_RESHAPE && cgraph->nodes[k]->src[0] != mm) {
+        ++k; // the offsets, a view of a tensor outside the group
+    }
+    if (k >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor *       sub = cgraph->nodes[k];
+    const ggml_tensor * off = sub->src[1];
+    if (sub->op != GGML_OP_SUB || sub->src[0] != mm || sub->type != GGML_TYPE_F32 || !ggml_are_same_shape(sub, mm) ||
+        sub->nb[0] != sizeof(float) || sub->nb[1] != mm->nb[1] || sub->nb[2] != mm->nb[2] || sub->nb[3] != mm->nb[3] ||
+        off->type != GGML_TYPE_F32 || off->ne[0] != 1 || off->ne[1] != mm->ne[1] || off->ne[2] != mm->ne[2] || off->ne[3] != mm->ne[3]) {
+        return 0;
+    }
+    const int     idxs[] = { i, k };
+    const ggml_op ops[]  = { GGML_OP_MUL_MAT, GGML_OP_SUB };
+    const int     outs[] = { k };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, outs, 1) ||
+        ggml_cuda_tensors_overlap(sub, mm->src[0]) || ggml_cuda_tensors_overlap(sub, mm->src[1]) || ggml_cuda_tensors_overlap(sub, off)) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_small_k(*cuda_ctx, mm->src[0], mm->src[1], sub, off);
+    return k - i;
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     switch (cgraph->nodes[i]->op) {
+        case GGML_OP_MUL_MAT:
+            return ggml_cuda_try_fuse_mmsk_sub(cuda_ctx, cgraph, i);
         case GGML_OP_CONCAT:
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
                 return n;
@@ -2216,6 +2273,85 @@ static bool ggml_cuda_match_dot_sigmoid_gate_add(
         return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
     };
     return !overlaps(w, dst) && !overlaps(x, dst);
+}
+
+// rms_norm*w1 + r [*scale] -> rms_norm*w2: two norms in a row (post-norm blocks: Gemma 4, LFM3), one launch for both.
+// The residual (add or scale) and the second product are the outputs.
+static int ggml_cuda_try_fuse_rms_norm2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_RMS_NORM2") != nullptr;
+    if (disabled) {
+        return 0;
+    }
+    ggml_tensor ** n = cgraph->nodes + i;
+    int n1 = 0;
+    if (i + 5 < cgraph->n_nodes && n[0]->op == GGML_OP_RMS_NORM && n[1]->op == GGML_OP_MUL && n[2]->op == GGML_OP_ADD &&
+            n[3]->op == GGML_OP_MUL && n[4]->op == GGML_OP_RMS_NORM && n[5]->op == GGML_OP_MUL && n[4]->src[0] == n[3] &&
+            (n[3]->src[0] == n[2] || n[3]->src[1] == n[2])) {
+        n1 = 4;
+    } else if (i + 4 < cgraph->n_nodes && n[0]->op == GGML_OP_RMS_NORM && n[1]->op == GGML_OP_MUL && n[2]->op == GGML_OP_ADD &&
+            n[3]->op == GGML_OP_RMS_NORM && n[4]->op == GGML_OP_MUL && n[3]->src[0] == n[2]) {
+        n1 = 3;
+    }
+    if (n1 == 0) {
+        return 0;
+    }
+    ggml_tensor * norm1 = n[0];
+    ggml_tensor * mul1  = n[1];
+    ggml_tensor * add   = n[2];
+    ggml_tensor * scale = n1 == 4 ? n[3] : nullptr;
+    ggml_tensor * norm2 = n[n1];
+    ggml_tensor * mul2  = n[n1 + 1];
+    if ((mul1->src[0] != norm1 && mul1->src[1] != norm1) || (add->src[0] != mul1 && add->src[1] != mul1) ||
+            (mul2->src[0] != norm2 && mul2->src[1] != norm2)) {
+        return 0;
+    }
+    const ggml_op ops3[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const ggml_op ops4[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int outputs[] = { i + n1 - 1, i + n1 + 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, n1 + 2, n1 == 4 ? ops4 : ops3, outputs, 2)) {
+        return 0;
+    }
+    // the kernel does not write norm1, mul1, norm2 (and the add before a scale): each must have one use, not be an operand of the chain too
+    for (int k = 0; k <= n1; k++) {
+        if (i + k != outputs[0] && ggml_node_get_use_count(cgraph, i + k) != 1) {
+            return 0;
+        }
+    }
+    // A thread writes only values of the row it has read, after the reads (block barriers in between), so an output may take
+    // the exact place of x or r (in-place add), but not overlap them otherwise.
+    {
+        const ggml_tensor * x  = norm1->src[0];
+        const ggml_tensor * r  = add->src[0] == mul1 ? add->src[1] : add->src[0];
+        const ggml_tensor * w1 = mul1->src[0] == norm1 ? mul1->src[1] : mul1->src[0];
+        const ggml_tensor * w2 = mul2->src[0] == norm2 ? mul2->src[1] : mul2->src[0];
+        const ggml_tensor * s  = scale ? (scale->src[0] == add ? scale->src[1] : scale->src[0]) : nullptr;
+        const ggml_tensor * y  = scale ? scale : add;
+        auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+            const char * a0 = (const char *) a->data; const char * a1 = a0 + ggml_nbytes(a);
+            const char * b0 = (const char *) b->data; const char * b1 = b0 + ggml_nbytes(b);
+            return a0 < b1 && b0 < a1;
+        };
+        auto exact = [](const ggml_tensor * a, const ggml_tensor * b) {
+            return a->data == b->data && ggml_nbytes(a) == ggml_nbytes(b) && a->nb[1] == b->nb[1];
+        };
+        for (const ggml_tensor * out : { y, (const ggml_tensor *) mul2 }) {
+            for (const ggml_tensor * in : { x, r }) {
+                if (overlap(out, in) && !exact(out, in)) {
+                    return 0;
+                }
+            }
+            if (overlap(out, w1) || overlap(out, w2) || (s && overlap(out, s))) {
+                return 0;
+            }
+        }
+        if (overlap(y, mul2)) {
+            return 0;
+        }
+    }
+    if (!ggml_cuda_op_rms_norm2(*cuda_ctx, norm1, mul1, add, scale, norm2, mul2, ggml_cuda_q8_1_consumer(cuda_ctx, cgraph, i + n1 + 1, true, true))) {
+        return 0;
+    }
+    return n1 + 1;
 }
 
 // try and fuse nodes and return the number of nodes to skip
@@ -2870,6 +3006,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr);
         return 2;
+    }
+
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_rms_norm2(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     if (node->op == GGML_OP_RMS_NORM && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL }, {})) {

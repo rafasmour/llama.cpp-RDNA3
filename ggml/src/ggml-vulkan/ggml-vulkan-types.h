@@ -601,6 +601,8 @@ static constexpr std::initializer_list<ggml_op> rms_norm_view_set_rows_pattern {
 
 static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
+static constexpr std::initializer_list<ggml_op> mul_mat_reshape_add_pattern { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_ADD };
+
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -609,6 +611,12 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
+
+// activation scale in front of a MUL_MAT_ID (llm_graph_context::build_amax_src1_f16):
+// abs, max pool over the row, scale, log, scale, ceil, clamp, scale, exp, div
+static constexpr std::initializer_list<ggml_op> amax_scale_pattern { GGML_OP_UNARY, GGML_OP_POOL_1D, GGML_OP_SCALE, GGML_OP_LOG,
+                                                                     GGML_OP_SCALE, GGML_OP_UNARY,   GGML_OP_CLAMP, GGML_OP_SCALE,
+                                                                     GGML_OP_UNARY, GGML_OP_DIV };
 
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
@@ -687,6 +695,7 @@ enum rms_norm_mode {
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
+    RMS_NORM_SCALE,
     RMS_NORM_COUNT,
 };
 
@@ -705,6 +714,11 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_mul_rope_vie
 static constexpr std::initializer_list<std::array<int, 3>> rms_norm_view_set_rows_edges {
     { 1, 0, 0 }, // view->src[0]     == rms_norm
     { 2, 0, 1 }, // set_rows->src[0] == view
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> mul_mat_reshape_add_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul_mat
+    { 2, 0, 1 }, // add->src[0]     == reshape
 };
 
 static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
@@ -1010,6 +1024,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
+    vk_pipeline pipeline_amax_scale_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
@@ -1028,6 +1043,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
     vk_pipeline pipeline_pool1d_f32;
+    vk_pipeline pipeline_pool1d_subgroup_f32;
     vk_pipeline pipeline_pool2d_f32;
     vk_pipeline pipeline_pool2d_subgroup_f32;
     vk_pipeline pipeline_rwkv_wkv6_f32;
@@ -1397,6 +1413,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_amax_scale {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

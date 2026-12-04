@@ -229,6 +229,19 @@ struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_iter;
 };
 
+struct vk_op_amax_scale_push_constants {
+    uint32_t n;
+    uint32_t nrows;
+    uint32_t x_offset;
+    uint32_t d_offset;
+    uint32_t e_offset;
+    float s0;
+    float s1;
+    float lo;
+    float hi;
+    float s2;
+};
+
 struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;
@@ -1271,6 +1284,6 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
         (uint32_t)src1->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2],(uint32_t)src1->ne[3], (uint32_t)src1->nb[0] / src1_type_size, (uint32_t)src1->nb[1] / src1_type_size, (uint32_t)src1->nb[2] / src1_type_size, (uint32_t)src1->nb[3] / src1_type_size,
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],(uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
         0,
-        eps, 0.0f, (int32_t)num_partials,
+        eps, 1.0f, (int32_t)num_partials,
     };
 }

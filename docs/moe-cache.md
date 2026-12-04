@@ -1,6 +1,6 @@
 # MoE cache
 
-When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), the MoE cache keeps the most used ones in device memory for small batches (decode, speculative decoding). Large batches still upload the experts they use.
+When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), the MoE cache keeps the most used ones in device memory for small batches (decode, speculative decoding). Large batches still upload the experts they use. They do not evict experts from the cache, but while the cache has empty slots (e.g. after the model is loaded) they put the experts they use most into them, so the first prompt fills the cache.
 
 | Argument | |
 |---|---|
