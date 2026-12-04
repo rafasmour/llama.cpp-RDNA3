@@ -5489,6 +5489,67 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 };
 
+// qwen4exp hc_combine with the merged down_inject matmul: the scatter weights are 2*sigmoid of the last hc columns of a
+// scaled [n_lo + hc, T] matmul output, i.e. a non-contiguous view, so backends can fuse SIGMOID -> SCALE -> DSV4_HC_POST
+// (no input scale between the split and the sigmoid).
+// with_lo: the merged output is a matmul result and its first n_lo columns also feed SILU -> MUL_MAT (the hc_mix lo path),
+// the SCALE -> VIEW -> SILU fusion on the same node
+struct test_dsv4_hc_post_gate3 : public test_dsv4_hc {
+    const int64_t n_embd;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+    const bool    with_lo;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "DSV4_HC_POST_GATE3";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_lo, n_tokens, with_lo);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_dsv4_hc_post_gate3(int64_t n_embd = 2560, int64_t n_lo = 256, int64_t n_tokens = 1, bool with_lo = false)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), with_lo(with_lo) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+
+        ggml_tensor * gate = nullptr;
+        if (with_lo) {
+            constexpr int64_t n_in = 64;
+            ggml_tensor * inp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_in, n_tokens);
+            ggml_tensor * w_di = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_in, n_lo + hc);
+            gate = ggml_mul_mat(ctx, w_di, inp);
+        } else {
+            gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + hc, n_tokens);
+            ggml_set_name(gate, "gate");
+        }
+
+        // the merged matmul output [n_lo + hc, T], scaled by 1/hc before the split
+        ggml_tensor * merged = ggml_scale(ctx, gate, 1.0f / (float) hc);
+        ggml_tensor * inject = ggml_view_2d(ctx, merged, hc, n_tokens, merged->nb[1], ggml_row_size(merged->type, n_lo));
+
+        if (with_lo) {
+            ggml_tensor * lo   = ggml_view_2d(ctx, merged, n_lo, n_tokens, merged->nb[1], 0);
+            ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo, n_embd);
+            x = ggml_add(ctx, x, ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo)));
+        }
+
+        ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+
+        out = ggml_dsv4_hc_post(ctx, x, residual, w, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -13368,6 +13429,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    // SIGMOID -> SCALE -> DSV4_HC_POST on a view of the merged down_inject output (w2-qwen4-hc-fusions)
+    for (int64_t n_tokens : {1, 3, 512}) {
+        test_cases.emplace_back(new test_dsv4_hc_post_gate3(2560, 256, n_tokens));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_post_gate3(31, 5, 17));
+    for (int64_t n_tokens : {1, 3, 512}) {
+        test_cases.emplace_back(new test_dsv4_hc_post_gate3(2560, 256, n_tokens, true));
+    }
+    test_cases.emplace_back(new test_dsv4_hc_post_gate3(96, 40, 17, true));
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -17196,6 +17266,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(7168, n_tokens));             // DeepSeek-V4-Pro
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
+        test_cases.emplace_back(new test_dsv4_hc_post_gate3(2560, 256, n_tokens));       // Qwen4-Exp merged down_inject layout
+        test_cases.emplace_back(new test_dsv4_hc_post_gate3(2560, 256, n_tokens, true)); // same, with the lo SILU path
     }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
