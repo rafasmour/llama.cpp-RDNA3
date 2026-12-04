@@ -932,6 +932,39 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+#if defined(GGML_USE_HIP)
+// 8 consecutive values of a q8_0/q4_0 row as half. v_perm puts each byte below 0x64 (half 1024 + byte), then the offset
+// is subtracted and the scale applied: the same values as int8 -> half -> * d, with 1.75 instead of ~4 ALU ops per value.
+template <ggml_type type_KV>
+static __device__ __forceinline__ void fattn_dequant8_f16(const char * __restrict__ row, const int i0, half2 * __restrict__ dst) {
+    uint32_t q[2];
+    half d;
+    if constexpr (type_KV == GGML_TYPE_Q8_0) {
+        const block_q8_0 * x = (const block_q8_0 *) row + i0/QK8_0;
+        ggml_cuda_memcpy_1<8, 2>(q, x->qs + i0 % QK8_0);
+        q[0] ^= 0x80808080u;
+        q[1] ^= 0x80808080u;
+        d = x->d;
+    } else {
+        const block_q4_0 * x = (const block_q4_0 *) row + i0/QK4_0;
+        const int shift = 4*((i0 % QK4_0) / (QK4_0/2));
+        ggml_cuda_memcpy_1<8, 2>(q, x->qs + i0 % (QK4_0/2));
+        q[0] = (q[0] >> shift) & 0x0F0F0F0Fu;
+        q[1] = (q[1] >> shift) & 0x0F0F0F0Fu;
+        d = x->d;
+    }
+    const half2 d2   = __half2half2(d);
+    const half2 off2 = __float2half2_rn(type_KV == GGML_TYPE_Q8_0 ? -1152.0f : -1032.0f);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t lo = ggml_hip_perm(0x64646464u, q[j], 0x04010400u);
+        const uint32_t hi = ggml_hip_perm(0x64646464u, q[j], 0x04030402u);
+        dst[2*j + 0] = (*(const half2 *) &lo + off2) * d2;
+        dst[2*j + 1] = (*(const half2 *) &hi + off2) * d2;
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 // Quantized K/V rows (Q8_0, Q4_0) dequantized while loading to the tile, used by the tile kernel on RDNA3.
 // KV points at row 0 and the column of the first element of the tile, a row is stride_KV blocks apart.
 template <ggml_type type_KV, int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, typename T_dst>
@@ -998,12 +1031,23 @@ struct flash_attn_load_tile_quant {
                         tmp[l] = T_el(0.0f);
                     }
                     if (valid) {
+#if defined(GGML_USE_HIP)
+                        constexpr bool perm_f16 = std::is_same_v<T_el, half> && ne_chunk == 8;
+#else
+                        constexpr bool perm_f16 = false;
+#endif // defined(GGML_USE_HIP)
+                        if constexpr (perm_f16) {
+#if defined(GGML_USE_HIP)
+                            fattn_dequant8_f16<type_KV>(row, k*ne_chunk, (half2 *) tmp);
+#endif // defined(GGML_USE_HIP)
+                        } else {
 #pragma unroll
-                        for (int l = 0; l < ne_chunk; l += ne_1) {
-                            if constexpr (type_KV == GGML_TYPE_Q8_0) {
-                                dequantize_V_q8_0<T_el, ne_1>(row, tmp + l, k*ne_chunk + l);
-                            } else {
-                                dequantize_V_q4_0<T_el, ne_1>(row, tmp + l, k*ne_chunk + l);
+                            for (int l = 0; l < ne_chunk; l += ne_1) {
+                                if constexpr (type_KV == GGML_TYPE_Q8_0) {
+                                    dequantize_V_q8_0<T_el, ne_1>(row, tmp + l, k*ne_chunk + l);
+                                } else {
+                                    dequantize_V_q4_0<T_el, ne_1>(row, tmp + l, k*ne_chunk + l);
+                                }
                             }
                         }
                     }
@@ -1727,6 +1771,17 @@ void launch_fattn(
                 nwaves_best = nwaves;
                 efficiency_percent_best = efficiency_percent;
                 parallel_blocks = parallel_blocks_test;
+            }
+        }
+
+        // GGML_CUDA_FA_DECODE_SPLIT_CAP=<n>: at most n blocks per CU for decode with quantized K/V, fewer splits to combine (changes the summation order)
+        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && Q->ne[1] <= 8 && !use_sparse && (ggml_is_quantized(K->type) || ggml_is_quantized(V->type))) {
+            static const int split_cap = [] {
+                const char * env = getenv("GGML_CUDA_FA_DECODE_SPLIT_CAP");
+                return env != nullptr ? std::max(atoi(env), 0) : 0;
+            }();
+            if (split_cap > 0) {
+                parallel_blocks = std::max(1, std::min(parallel_blocks, (split_cap*nsm) / ntiles_dst));
             }
         }
 
