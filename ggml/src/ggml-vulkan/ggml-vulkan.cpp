@@ -4239,6 +4239,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_amax_scale_f32, "amax_scale_f32", amax_scale_f32_len, amax_scale_f32_data, "main", 3, sizeof(vk_op_amax_scale_push_constants), {1, 1, 1}, { 256 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
@@ -8365,6 +8366,40 @@ void ggml_vk_dsv4_hc_comb(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, mixes, scale, base, nullptr, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { mixes_buf, scale_buf, base_buf, dst_buf }, pc, { n_tokens, 1, 1 });
+}
+
+// amax_scale_pattern at node_idx: e = node_idx + 8, dst = node_idx + 9
+static void ggml_vk_amax_scale(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    ggml_tensor ** n = cgraph->nodes + node_idx;
+    const ggml_tensor * x = n[0]->src[0];
+    ggml_tensor * e   = n[8];
+    ggml_tensor * dst = n[9];
+    VK_LOG_DEBUG("ggml_vk_amax_scale(" << x << ", " << e << ", " << dst << ")");
+
+    vk_pipeline pipeline = ctx->device->pipeline_amax_scale_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,   true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+    const vk_subbuffer e_buf = ggml_vk_tensor_subbuffer(ctx, e,   true);
+
+    const uint32_t nrows = (uint32_t) ggml_nrows(x);
+    vk_op_amax_scale_push_constants pc = {
+        (uint32_t) x->ne[0], nrows,
+        (uint32_t) (get_misalign_bytes(ctx, x)   / ggml_type_size(x->type)),
+        (uint32_t) (get_misalign_bytes(ctx, dst) / ggml_type_size(dst->type)),
+        (uint32_t) (get_misalign_bytes(ctx, e)   / ggml_type_size(e->type)),
+        ggml_get_op_params_f32(n[2], 0), ggml_get_op_params_f32(n[4], 0),
+        ggml_get_op_params_f32(n[6], 0), ggml_get_op_params_f32(n[6], 1),
+        ggml_get_op_params_f32(n[7], 0),
+    };
+
+    const uint32_t max_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t groups_y = CEIL_DIV(nrows, max_x);
+    const uint32_t groups_x = CEIL_DIV(nrows, groups_y);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, d_buf, e_buf }, pc, { groups_x, groups_y, 1 });
 }
 
 void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * weights, ggml_tensor * dst) {
@@ -14414,6 +14449,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_UNARY:
+        if (ctx->fused_amax_scale) {
+            ggml_vk_amax_scale(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
             break;
@@ -16008,6 +16047,46 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
     return true;
 }
 
+// amax_scale_pattern: one max per row of x, the scale e read again behind the mat-mul, dst = x / e
+static bool ggml_vk_can_fuse_amax_scale(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->device->pipeline_amax_scale_f32 == nullptr ||
+        !ggml_can_fuse_subgraph(cgraph, node_idx, amax_scale_pattern, { node_idx + 8, node_idx + 9 })) {
+        return false;
+    }
+    ggml_tensor ** n = cgraph->nodes + node_idx;
+    const ggml_tensor * x   = n[0]->src[0];
+    const ggml_tensor * e   = n[8];
+    const ggml_tensor * dst = n[9];
+
+    for (int k = 1; k <= 8; k++) {
+        if (n[k]->src[0] != n[k - 1] || n[k]->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    if (dst->src[0] != x || dst->src[1] != e || x->type != GGML_TYPE_F32 || n[0]->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ggml_get_unary_op(n[0]) != GGML_UNARY_OP_ABS || ggml_get_unary_op(n[5]) != GGML_UNARY_OP_CEIL ||
+        ggml_get_unary_op(n[8]) != GGML_UNARY_OP_EXP) {
+        return false;
+    }
+    const int32_t * pool = (const int32_t *) n[1]->op_params;
+    if (pool[0] != GGML_OP_POOL_MAX || pool[1] != x->ne[0] || pool[2] != x->ne[0] || pool[3] != 0) {
+        return false;
+    }
+    // the scale ops have no bias
+    for (int k : { 2, 4, 7 }) {
+        if (ggml_get_op_params_f32(n[k], 1) != 0.0f) {
+            return false;
+        }
+    }
+    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(e) || !ggml_is_contiguous(dst) || !ggml_are_same_shape(x, dst) ||
+        ggml_nelements(e) != ggml_nrows(x) || x->ne[0] > UINT32_MAX || ggml_nrows(x) > UINT32_MAX) {
+        return false;
+    }
+    return true;
+}
+
 bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     GGML_UNUSED(ctx);
     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
@@ -16351,6 +16430,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_amax_scale = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -16470,6 +16550,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = false;
+            } else if (ggml_vk_can_fuse_amax_scale(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = amax_scale_pattern.size() - 1;
+                // e is read again behind the mat-mul
+                ctx->fused_ops_write_mask |= 1 << 8;
+                ctx->fused_amax_scale = true;
+                fusion_string = "AMAX_SCALE";
+                // a workgroup reads its whole row before it writes, so dst may take the exact place of x
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[9] = true;
             } else if (ggml_vk_can_fuse_snake(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 4;
                 fusion_string = "SNAKE";
@@ -16593,6 +16683,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_amax_scale = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -16840,6 +16931,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(snake_pattern)) {
             continue;
         }
+        if (keep_pattern(amax_scale_pattern)) {
+            continue;
+        }
         if (keep_pattern(topk_qsa_pattern)) {
             continue;
         }
@@ -16898,6 +16992,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(topk_moe_early_softmax, j) ||
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
+                match_pattern(amax_scale_pattern, j) ||
                 in_qsa_pattern(j) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||

@@ -229,6 +229,19 @@ struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_iter;
 };
 
+struct vk_op_amax_scale_push_constants {
+    uint32_t n;
+    uint32_t nrows;
+    uint32_t x_offset;
+    uint32_t d_offset;
+    uint32_t e_offset;
+    float s0;
+    float s1;
+    float lo;
+    float hi;
+    float s2;
+};
+
 struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;
