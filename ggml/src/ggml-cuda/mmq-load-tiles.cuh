@@ -1010,6 +1010,171 @@ static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q8_0(
         x_df[i*sram_stride + kbxd] = d_cache[d_idx++];
     }
 }
+
+// Prefetch/store split of the Q4_0 and IQ4_XS tile loaders (same math as ggml_cuda_mmq_load_tiles_q4_0 and _iq4_xs, only the
+// schedule differs): the raw quants and scales of the next K tile are read into registers before the WMMA of the current tile
+// and only converted and written to shared memory afterwards. qs_cache holds one int per row of the thread's row set,
+// d_cache the (already combined) scale of the 4 scale rows of the thread.
+template <ggml_type type, int J, bool fallback, int NQ>
+static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles_q4_0(
+        const char * __restrict__ x, const int kbx0, const int i_max, const int stride,
+        int (&qs_cache)[NQ], float (&d_cache)[4]) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr int nwarps    = nthreads / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    static_assert(warp_size == 32 && nthreads == 128 && I == 64, "unexpected Q4_0 MMQ configuration");
+    static_assert(NQ == I/nwarps, "qs_cache has the wrong size");
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_0);
+    static_assert(threads_per_row == warp_size, "one warp must cover one row");
+    const int kbx  = threadIdx.x / QI4_0;
+    const int kqsx = threadIdx.x % QI4_0;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q4_0 * bxi = (const block_q4_0 *) x + kbx0 + i*stride + kbx;
+        qs_cache[i0/nwarps] = get_int_b2(bxi->qs, kqsx);
+    }
+
+    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI4_0;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    static_assert(I/(nwarps*rows_per_warp) <= 4, "d_cache too small");
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+    int d_idx = 0;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q4_0 * bxi = (const block_q4_0 *) x + kbx0 + i*stride + kbxd;
+        d_cache[d_idx++] = bxi->d;
+    }
+}
+
+template <ggml_type type, int J, bool fallback, int NQ>
+static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_q4_0(
+        int * __restrict__ x_tile, const int (&qs_cache)[NQ], const float (&d_cache)[4]) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr int nwarps      = nthreads / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    static_assert(warp_size == 32 && nthreads == 128 && I == 64, "unexpected Q4_0 MMQ configuration");
+    static_assert(NQ == I/nwarps, "qs_cache has the wrong size");
+
+    int   * x_qs = x_tile;
+    float * x_df = (float *) (x_tile + 2*MMQ_TILE_NE_K);
+
+    const int kbx  = threadIdx.x / QI4_0;
+    const int kqsx = threadIdx.x % QI4_0;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        const int i   = i0 + threadIdx.y;
+        const int qs0 = qs_cache[i0/nwarps];
+        x_qs[i*sram_stride + kbx*(2*QI4_0) + kqsx + 0]     = __vsub4((qs0 >> 0) & 0x0F0F0F0F, 0x08080808);
+        x_qs[i*sram_stride + kbx*(2*QI4_0) + kqsx + QI4_0] = __vsub4((qs0 >> 4) & 0x0F0F0F0F, 0x08080808);
+    }
+
+    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI4_0;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+    int d_idx = 0;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        const int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+        x_df[i*sram_stride + kbxd] = d_cache[d_idx++];
+    }
+}
+
+template <ggml_type type, int J, bool fallback, bool has_fusion, int NQ>
+static __device__ __forceinline__ void ggml_cuda_mmq_prefetch_tiles_iq4_xs(
+        const char * __restrict__ x, const char * __restrict__ x_gate, const int kbx0, const int i_max, const int stride,
+        int (&qs_cache)[NQ], float (&d_cache)[4]) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads  = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr int nwarps    = nthreads / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    static_assert(warp_size == 32 && nthreads == 128 && I == 64, "unexpected IQ4_XS MMQ configuration");
+    static_assert(NQ == I/nwarps, "qs_cache has the wrong size");
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * QR4_XS);
+    static_assert(threads_per_row == warp_size, "one warp must cover one row");
+    const int kqsx = threadIdx.x;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq4_xs * bxi = ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
+        qs_cache[i0/nwarps] = get_int_b4(bxi->qs, kqsx);
+    }
+
+    constexpr int rows_per_warp = warp_size / 8;
+    static_assert(I/(nwarps*rows_per_warp) <= 4, "d_cache too small");
+    int d_idx = 0;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / (MMQ_TILE_NE_K/4);
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq4_xs * bxi = ggml_cuda_mmq_x_row<block_iq4_xs, has_fusion>(x, x_gate, kbx0, i, stride);
+
+        const float d = __half2float(bxi->d);
+
+        const int ls = ((bxi->scales_l[(threadIdx.x % 8)/2] >> (4*(threadIdx.x % 2))) & 0x0F)
+            | (((bxi->scales_h >> (2*(threadIdx.x % 8))) & 0x03) << 4);
+
+        d_cache[d_idx++] = d * (ls - 32);
+    }
+}
+
+template <ggml_type type, int J, bool fallback, int NQ>
+static __device__ __forceinline__ void ggml_cuda_mmq_store_tiles_iq4_xs(
+        int * __restrict__ x_tile, const int (&qs_cache)[NQ], const float (&d_cache)[4]) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads    = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr int nwarps      = nthreads / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    static_assert(warp_size == 32 && nthreads == 128 && I == 64, "unexpected IQ4_XS MMQ configuration");
+    static_assert(NQ == I/nwarps, "qs_cache has the wrong size");
+
+    int   * x_qs = x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+
+    const int kqsx = threadIdx.x;
+    const int k0   = 8 * (kqsx / 4) + kqsx % 4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        const int i = i0 + threadIdx.y;
+        const int2 v = get_int_from_table_16(qs_cache[i0/nwarps], kvalues_iq4nl);
+        x_qs[i*sram_stride + k0 + 0] = v.x;
+        x_qs[i*sram_stride + k0 + 4] = v.y;
+    }
+
+    constexpr int rows_per_warp = warp_size / 8;
+    int d_idx = 0;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        const int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / (MMQ_TILE_NE_K/4);
+        x_df[i*sram_stride + threadIdx.x % 8] = d_cache[d_idx++];
+    }
+}
 #endif // defined(RDNA3)
 
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q5_K(
