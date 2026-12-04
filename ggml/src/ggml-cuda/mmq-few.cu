@@ -6,7 +6,6 @@
 #include "vecdotq.cuh"
 
 #include <cstdlib>
-#include <string>
 #include <type_traits>
 
 // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
@@ -1576,18 +1575,18 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
             case GGML_TYPE_Q8_0:   return make_int2(9, 16); // fork: tuned on the RX 7900 XT, MMQ is faster above 16 columns
             case GGML_TYPE_IQ2_S:
             case GGML_TYPE_IQ3_XXS:
-            case GGML_TYPE_IQ3_S: { // fork: MMVQ decodes the grid once per row but its per-column work grows with the columns
-                // experiment: GGML_CUDA_MMQ_FEW_IQ_MIN (default 2, 0 disables), GGML_CUDA_MMQ_FEW_IQ_TYPES (type ids, default 18,21,22)
+            case GGML_TYPE_IQ3_S: { // fork, opt-in: MMVQ decodes the grid once per row but its per-column work grows with the columns
+                // GGML_CUDA_MMQ_FEW_IQ=1 enables it from 7 columns (verify batches), GGML_CUDA_MMQ_FEW_IQ_MIN=<n> changes the minimum (2 to 5 was
+                // break-even or worse in the prototype). Not used for the fused gate/up mat-vec of MMVQ, see GGML_CUDA_MMVQ_IQ_MULTIROW.
                 static const int min_ncols = [] {
-                    const char * e = getenv("GGML_CUDA_MMQ_FEW_IQ_MIN");
-                    return e ? atoi(e) : 2;
+                    const char * e = getenv("GGML_CUDA_MMQ_FEW_IQ");
+                    if (!e || atoi(e) == 0) {
+                        return 0;
+                    }
+                    const char * m = getenv("GGML_CUDA_MMQ_FEW_IQ_MIN");
+                    return m ? std::max(atoi(m), 0) : 7;
                 }();
-                static const std::string types = [] {
-                    const char * e = getenv("GGML_CUDA_MMQ_FEW_IQ_TYPES");
-                    return "," + std::string(e ? e : "18,21,22") + ",";
-                }();
-                const bool on = min_ncols > 0 && types.find("," + std::to_string(int(type)) + ",") != std::string::npos;
-                return on ? make_int2(min_ncols, 16) : make_int2(0, 0);
+                return min_ncols > 0 ? make_int2(min_ncols, 16) : make_int2(0, 0);
             }
             default:               return make_int2(0,  0);
         }

@@ -15461,6 +15461,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 63,  5, 4608, {3, 2}, {2, 2}));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 13, 2304, {2, 3}, {1, 1}, {0, 2, 1, 3}));
     }
+    // [w2 gemma-iq-verify] I-quant verify batches (Gemma 4 31B: k 5376): 2 to 8 columns (MMVQ, optionally with several rows per block
+    // (GGML_CUDA_MMVQ_IQ_MULTIROW), few-row WMMA MMQ from 7 columns (GGML_CUDA_MMQ_FEW_IQ)), 12 and 16 columns, plain and fused gate/up + GLU
+    for (ggml_type type_a : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        for (int64_t m : {16384, 8192}) {
+            for (int64_t n : {2, 3, 4, 5, 6, 7, 8, 12, 16}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 5376, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_GEGLU, n, m, 5376,
+                    false, 1, 1, false, false, true, false, { 1, 1 }));
+            }
+        }
+        // rows that are not a multiple of 2 or 4 (the multi-row variants must fall back)
+        for (int64_t m : {1002, 1001}) {
+            for (int64_t n : {4, 7, 8}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 5376, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat_fusion(type_a, GGML_GLU_OP_SWIGLU, n, m, 5376,
+                    false, 1, 1, false, false, true, false, { 1, 1 }));
+            }
+        }
+    }
     // partial column group, broadcast, padded rows, src1 in [0, 1], src0 in a weights buffer
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1000,  5, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,   64, 13, 4608, {3, 2}, {2, 2}));

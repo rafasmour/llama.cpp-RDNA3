@@ -194,6 +194,15 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(
         return false;
     }
 
+    // The opt-in few-row WMMA MMQ for the I-quants (GGML_CUDA_MMQ_FEW_IQ) has no fused gate/GLU: it takes these matmuls, which then run
+    // unfused, unless the opt-in multi-row mat-vec (GGML_CUDA_MMVQ_IQ_MULTIROW) covers them: with both on the fused mat-vec wins.
+    // Without GGML_CUDA_MMQ_FEW_IQ few-row MMQ does not take I-quants on RDNA3, so this does not change anything there.
+    if (tensor->op == GGML_OP_MUL_MAT && GGML_CUDA_CC_IS_RDNA3_0(cc) &&
+            (src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ3_S) &&
+            ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc) && !ggml_cuda_mmvq_iq_multirow(src0->type, cc, src1->ne[1])) {
+        return false;
+    }
+
     return use_mul_mat_vec_q;
 }
 

@@ -4,6 +4,9 @@
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
+// whether the opt-in multi-row mat-vec of GGML_CUDA_MMVQ_IQ_MULTIROW covers a launch of this type with ncols columns (RDNA3 desktop)
+bool ggml_cuda_mmvq_iq_multirow(ggml_type type, int cc, int64_t ncols);
+
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);
