@@ -10,6 +10,8 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 
+#include "../src/llama-ext.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -19,6 +21,7 @@
 #include <map>
 #include <random>
 #include <cinttypes>
+#include <cstdlib>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -29,6 +32,18 @@
 
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
+
+// llama_process() of the draft context, timed for LLAMA_SPEC_TIMING
+static int32_t spec_process_dft(llama_context * ctx, enum llama_process_type type, llama_batch_ext * batch) {
+    common_spec_scoped_timer tm(COMMON_SPEC_TM_DRAFT_DECODE);
+    return llama_process(ctx, type, batch);
+}
+
+// common_sampler_sample() on the draft context, timed for LLAMA_SPEC_TIMING
+static llama_token spec_sample_dft(common_sampler * smpl, llama_context * ctx, int idx, bool grammar_first) {
+    common_spec_scoped_timer tm(COMMON_SPEC_TM_DRAFT_SAMPLE);
+    return common_sampler_sample(smpl, ctx, idx, grammar_first);
+}
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
 // both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
@@ -346,7 +361,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             return true;
         }
 
-        const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
 
         if (ret != 0) {
             SPC_ERR("failed to decode draft batch, ret = %d\n", ret);
@@ -393,7 +408,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             batch.add(dp.id_last, dp.pos0, seq_id, true);
         }
 
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             SPC_ERR("llama_process returned %d\n", ret);
             return;
@@ -413,7 +428,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_batch, true);
+                const llama_token id_sampled = spec_sample_dft(smpl, ctx_dft, i_batch, true);
                 ++i_batch;
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -461,7 +476,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             }
 
             // evaluate the drafted tokens on the draft model
-            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -695,6 +710,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         features_buf.resize((size_t) n_tokens * n_embd_enc, 0.0f);
 
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+            common_spec_scoped_timer tm_feat(COMMON_SPEC_TM_FEATURES);
             const float * layer = target_layer_ids[k] < n_layer_tgt
                 ? llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k])
                 : llama_get_embeddings_nextn(ctx_tgt);
@@ -724,7 +740,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 pos++;
             }
 
-            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_ENCODE, batch_enc.get());
+            const int32_t rc = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_ENCODE, batch_enc.get());
             if (rc != 0) {
                 SPC_ERR("llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                         rc, (int) n_chunk, (int) i);
@@ -793,7 +809,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         }
 
         if (batch.size() > 0) {
-            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            const int32_t rc = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (rc != 0) {
                 SPC_ERR("llama_process(ctx_dft) failed rc=%d (n_tokens=%d, ubatch_pos[0]=%d)\n",
                         rc, (int) batch.size(), (int) batch_in.tokens[0].pos[0]);
@@ -841,7 +857,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             return;
         }
 
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             SPC_ERR("llama_process returned %d\n", ret);
             return;
@@ -861,7 +877,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                common_sampler_sample(smpl, ctx_dft, i_batch, true);
+                spec_sample_dft(smpl, ctx_dft, i_batch, true);
                 // pre-norm hidden state of this position becomes g_embd for the next step
                 const float * prenorm = llama_get_embeddings_nextn_ith(ctx_dft, i_batch);
                 ++i_batch;
@@ -906,7 +922,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 break;
             }
 
-            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -1267,7 +1283,7 @@ public:
                 if (n_inject == 0) {
                     return true;
                 }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                const int32_t rc = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n", __func__, rc, (int) n_inject);
                     return false;
@@ -1314,7 +1330,11 @@ public:
                 // injects them into the K/V cache at the target positions
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                    const float * layer = nullptr;
+                    {
+                        common_spec_scoped_timer tm_feat(COMMON_SPEC_TM_FEATURES);
+                        layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                    }
                     if (!layer) {
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
                     }
@@ -1331,7 +1351,7 @@ public:
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                const int32_t rc = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
@@ -1379,7 +1399,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1402,7 +1422,7 @@ public:
 
             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                common_sampler_sample(smpl, ctx_dft, beg + i, true);
+                spec_sample_dft(smpl, ctx_dft, beg + i, true);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -1613,7 +1633,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1669,7 +1689,7 @@ public:
                     break;
                 }
 
-                common_sampler_sample(smpl, ctx_dft, idx, true);
+                spec_sample_dft(smpl, ctx_dft, idx, true);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -1760,7 +1780,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1943,7 +1963,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2215,7 +2235,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
-            const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+            const float * h_tgt = nullptr;
+            if (!dev_rows) {
+                common_spec_scoped_timer tm_feat(COMMON_SPEC_TM_FEATURES);
+                h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+            }
 
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
@@ -2254,7 +2278,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                const int32_t rc = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2294,7 +2318,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                {
+                    common_spec_scoped_timer tm_feat(COMMON_SPEC_TM_FEATURES);
+                    llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                }
                 continue;
             }
 
@@ -2374,7 +2401,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
-            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            int ret = spec_process_dft(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2392,7 +2419,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                const llama_token id_sampled = spec_sample_dft(smpl, ctx_dft, i_last[seq_id], true);
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -2492,6 +2519,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (dev_rows) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
+                common_spec_scoped_timer tm_feat(COMMON_SPEC_TM_FEATURES);
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
             }
             return;
@@ -3635,6 +3663,8 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+    common_spec_scoped_timer tm_inject(COMMON_SPEC_TM_INJECT);
+
     bool result = true;
 
     if (spec == nullptr) {
@@ -3648,10 +3678,85 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+//
+// LLAMA_SPEC_TIMING
+//
+
+static int64_t g_spec_tm_us[COMMON_SPEC_TM_COUNT] = {};
+static int64_t g_spec_tm_n [COMMON_SPEC_TM_COUNT] = {};
+
+bool common_spec_timing_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_SPEC_TIMING");
+        return e && *e && *e != '0';
+    }();
+    return enabled;
+}
+
+common_spec_scoped_timer::common_spec_scoped_timer(common_spec_tm_id id_) : id(id_), t_start(0) {
+    if (common_spec_timing_enabled()) {
+        t_start = ggml_time_us();
+    }
+}
+
+common_spec_scoped_timer::~common_spec_scoped_timer() {
+    if (t_start != 0) {
+        g_spec_tm_us[id] += ggml_time_us() - t_start;
+        g_spec_tm_n [id]++;
+    }
+}
+
+common_spec_timing_snapshot common_spec_timing_get(const llama_context * ctx_tgt, const llama_context * ctx_dft) {
+    common_spec_timing_snapshot res;
+    for (int i = 0; i < COMMON_SPEC_TM_COUNT; ++i) {
+        res.t_us[i] = g_spec_tm_us[i];
+        res.n   [i] = g_spec_tm_n [i];
+    }
+    for (const llama_context * ctx : { ctx_tgt, ctx_dft }) {
+        if (ctx) {
+            uint64_t n = 0, n_skip = 0, t = 0;
+            llama_get_sync_stats(ctx, &n, &n_skip, &t);
+            res.n_sync         += n;
+            res.n_sync_skipped += n_skip;
+            res.t_sync_us      += t;
+        }
+    }
+    return res;
+}
+
+void common_spec_timing_print(const char * what, const common_spec_timing_snapshot & from, const common_spec_timing_snapshot & to) {
+    if (!common_spec_timing_enabled()) {
+        return;
+    }
+
+    static const char * names[COMMON_SPEC_TM_COUNT] = {
+        "draft total", "  draft decode (host)", "  draft sample/read", "  feature reads (host)", "  inject (process)",
+        "verify decode (host launch)", "verify sync (GPU wait)", "verify candidate prepare", "verify sample+accept",
+    };
+
+    const int64_t n_steps = std::max<int64_t>(1, to.n[COMMON_SPEC_TM_VERIFY_ACCEPT] - from.n[COMMON_SPEC_TM_VERIFY_ACCEPT]);
+
+    LOG_INF("spec-timing %s: %" PRId64 " verify steps, per step (ms, calls/step):\n", what, n_steps);
+    for (int i = 0; i < COMMON_SPEC_TM_COUNT; ++i) {
+        const int64_t t = to.t_us[i] - from.t_us[i];
+        const int64_t n = to.n  [i] - from.n  [i];
+        if (n == 0) {
+            continue;
+        }
+        LOG_INF("spec-timing   %-28s %8.3f ms  (%5.2f calls)\n", names[i], t / 1000.0 / n_steps, (double) n / n_steps);
+    }
+    LOG_INF("spec-timing   %-28s %8.3f ms  (%5.2f waits, %5.2f reads skipped)\n", "llama_synchronize waits",
+            (to.t_sync_us - from.t_sync_us) / 1000.0 / n_steps,
+            (double) (to.n_sync - from.n_sync) / n_steps,
+            (double) (to.n_sync_skipped - from.n_sync_skipped) / n_steps);
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
     }
+
+    common_spec_scoped_timer tm_draft(COMMON_SPEC_TM_DRAFT);
 
     auto & dparams = spec->dparams;
 

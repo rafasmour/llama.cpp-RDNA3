@@ -111,6 +111,47 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
+//
+// per-step timing of the speculative loop, LLAMA_SPEC_TIMING=1 (off: the timers do nothing)
+//
+
+enum common_spec_tm_id {
+    COMMON_SPEC_TM_DRAFT,          // common_speculative_draft(), all drafters, whole call
+    COMMON_SPEC_TM_DRAFT_DECODE,   // llama_process() of the draft context (host time, includes any wait for the previous work)
+    COMMON_SPEC_TM_DRAFT_SAMPLE,   // reading the draft logits / tokens after the draft decode (includes the wait for it)
+    COMMON_SPEC_TM_FEATURES,       // reading the target features / hidden rows on the host (D2H waits included)
+    COMMON_SPEC_TM_INJECT,         // common_speculative_process(): feeding the target features to the drafter
+    COMMON_SPEC_TM_VERIFY_LAUNCH,  // llama_process() of the target verify decode (host time to build and queue the graph)
+    COMMON_SPEC_TM_VERIFY_SYNC,    // llama_synchronize() after the verify decode: waiting for the GPU
+    COMMON_SPEC_TM_VERIFY_PREPARE, // common_sampler_prepare(): the candidate scan of the verify rows
+    COMMON_SPEC_TM_VERIFY_ACCEPT,  // sampling and accepting the verify rows on the host
+    COMMON_SPEC_TM_COUNT,
+};
+
+bool common_spec_timing_enabled();
+
+struct common_spec_timing_snapshot {
+    int64_t  t_us[COMMON_SPEC_TM_COUNT] = {};
+    int64_t  n  [COMMON_SPEC_TM_COUNT] = {};
+    uint64_t n_sync         = 0; // llama_synchronize() calls that waited, target + draft context
+    uint64_t n_sync_skipped = 0; // output reads that did not wait again
+    uint64_t t_sync_us      = 0;
+};
+
+struct common_spec_scoped_timer {
+    common_spec_tm_id id;
+    int64_t           t_start;
+
+    explicit common_spec_scoped_timer(common_spec_tm_id id_);
+    ~common_spec_scoped_timer();
+};
+
+// the totals so far; the sync statistics come from the contexts (may be null)
+common_spec_timing_snapshot common_spec_timing_get(const llama_context * ctx_tgt, const llama_context * ctx_dft);
+
+// log the difference of two snapshots as a per-request summary (the steps are counted by the VERIFY_ACCEPT timer)
+void common_spec_timing_print(const char * what, const common_spec_timing_snapshot & from, const common_spec_timing_snapshot & to);
+
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }
 };

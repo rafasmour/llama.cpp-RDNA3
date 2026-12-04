@@ -165,3 +165,12 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Like llama_synchronize(), for code that is about to read the outputs of the last decode (the sampler, the speculative loop):
+// does nothing if no graph was computed since the last wait, so reading the rows of one batch one by one waits once.
+// LLAMA_SPEC_NO_SINGLE_SYNC=1 waits on every call, as llama_synchronize() does.
+LLAMA_API void llama_synchronize_outputs(struct llama_context * ctx);
+
+// Output synchronization statistics of a context: llama_synchronize() calls that waited on the backends, reads of the decode
+// outputs that found them ready and did not wait again (see LLAMA_SPEC_NO_SINGLE_SYNC), and the time spent waiting. Any pointer may be null.
+LLAMA_API void llama_get_sync_stats(const struct llama_context * ctx, uint64_t * n_sync, uint64_t * n_skipped, uint64_t * t_sync_us);
