@@ -18775,6 +18775,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // [w2 q6k-iq2-mmq] prompt matmuls around the RDNA3_0 MMQ vs dequant+hipBLAS crossover
+    // (GGML_CUDA_MMQ_MAX_COLS_{Q6_K,IQ2_XS,IQ2_S,Q2_K}): Nemotron Q6_K shapes, Gemma IQ2 shapes and the
+    // Qwen4 hc_up shape (q6_K, m=8192, k=256)
+    for (ggml_type type_a : { GGML_TYPE_Q6_K, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_Q2_K }) {
+        for (int64_t n : { 256, 512, 1024 }) {
+            for (auto mk : { std::pair<int64_t, int64_t>{10240, 2560}, {2560, 10240}, {2048, 2560},
+                             {16384, 5376}, {8192, 5376}, {4096, 5376} }) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    for (int64_t n : { 256, 512, 1024 }) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, n, 256, {1, 1}, {1, 1}));
+    }
+
 
     // [w2 q6k-lane-waste] Q6_K mat-vec, one column: rows of 1 to 2 and of 9 to 11 superblocks (RDNA3 GGML_CUDA_MMVQ_Q6K_LANES),
     // with the default shapes and a row count that is not a multiple of 4 next to them.
