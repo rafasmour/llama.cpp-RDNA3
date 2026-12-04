@@ -31,6 +31,7 @@
 #include <deque>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <filesystem>
 #include <random>
 #include <utility>
@@ -313,6 +314,12 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
+
+    // LLAMA_SPEC_TIMING: the totals when the task started, for the per-request summary
+    common_spec_timing_snapshot spec_tm0;
+
+    // LLAMA_SPEC_DEVICE_VERIFY: the backend greedy sampler registered for this slot's sequence in ctx_tgt, see launch_slot_with_task()
+    llama_sampler_ptr spec_dev_chain;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -837,6 +844,12 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        if (spec && common_spec_timing_enabled()) {
+            // the timers are global: with several slots generating at once a step is shared and counted for each of them
+            common_spec_timing_print(("slot " + std::to_string(id) + " task " + std::to_string(task ? task->id : -1)).c_str(),
+                    spec_tm0, common_spec_timing_get(ctx_tgt, ctx_dft));
+        }
     }
 
     json to_json(bool only_metrics = false) const {
@@ -1125,6 +1138,12 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+
+    // LLAMA_SPEC_DEVICE_VERIFY=1: verify the drafts of greedy requests with a backend argmax (opt-in)
+    const bool spec_device_verify = [] {
+        const char * e = std::getenv("LLAMA_SPEC_DEVICE_VERIFY");
+        return e && *e && *e != '0';
+    }();
 
     // see common_speculative_n_prompt_tail(), -1 = the drafters read the features of every prompt row
     int32_t n_spec_prompt_tail = -1;
@@ -2083,6 +2102,23 @@ private:
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
 
+            // the registration above replaced the sampler of the previous task
+            slot.spec_dev_chain.reset();
+
+            // LLAMA_SPEC_DEVICE_VERIFY: a greedy request verifies the draft on the device: the target argmax of every output row is
+            // selected there, so the logits of the rows are not copied to the host and the host scan of them is skipped.
+            // The accepted tokens are the same as with the host sampler, unless the two largest logits of a row are exactly equal.
+            if (!use_backend_sampling && spec && spec_device_verify && task.type != SERVER_TASK_TYPE_TTS &&
+                    common_sampler_is_greedy(slot.smpl.get(), model_tgt)) {
+                llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+                llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+                if (llama_set_sampler(ctx_tgt, slot.id, chain.get())) {
+                    slot.spec_dev_chain = std::move(chain);
+                    common_sampler_set_backend_greedy(slot.smpl.get(), true);
+                    SLT_TRC(slot, "%s", "greedy draft verification on the device\n");
+                }
+            }
+
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
 
@@ -2100,6 +2136,10 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+
+        if (spec && common_spec_timing_enabled()) {
+            slot.spec_tm0 = common_spec_timing_get(ctx_tgt, ctx_dft);
+        }
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -4734,16 +4774,34 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        // LLAMA_SPEC_TIMING: time the decodes that verify a draft
+        bool time_verify = false;
+        if (spec && common_spec_timing_enabled()) {
+            for (const auto & s : slots) {
+                time_verify = time_verify || (!s.spec_draft.empty() && !s.spec_i_batch.empty());
+            }
+        }
+
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             if (spec_skip) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, true);
             }
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            {
+                std::optional<common_spec_scoped_timer> tm;
+                if (time_verify) {
+                    tm.emplace(COMMON_SPEC_TM_VERIFY_LAUNCH);
+                }
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             if (spec_skip) {
                 llama_set_embeddings_layer_inp_skip(ctx_tgt, false);
             }
             if (ret == 0 && has_output) {
+                std::optional<common_spec_scoped_timer> tm;
+                if (time_verify) {
+                    tm.emplace(COMMON_SPEC_TM_VERIFY_SYNC);
+                }
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -4888,6 +4946,7 @@ private:
                 }
             });
             if (rows.size() > 1) {
+                common_spec_scoped_timer tm(COMMON_SPEC_TM_VERIFY_PREPARE);
                 common_sampler_prepare(ctx_tgt, rows, params_base.cpuparams.n_threads);
             }
         }
@@ -5002,6 +5061,8 @@ private:
             const size_t n_draft = slot.spec_draft.size();
 
             GGML_ASSERT(n_draft > 0);
+
+            common_spec_scoped_timer tm_accept(COMMON_SPEC_TM_VERIFY_ACCEPT);
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);

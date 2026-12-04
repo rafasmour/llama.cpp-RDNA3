@@ -945,7 +945,13 @@ void llama_context::synchronize() {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
+    {
+        const int64_t t_start = ggml_time_us();
+        ggml_backend_sched_synchronize(sched.get());
+        t_sync_us += ggml_time_us() - t_start;
+        n_sync++;
+    }
+    outputs_pending = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -972,6 +978,22 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+}
+
+void llama_context::synchronize_outputs() {
+    // the outputs of the last decode are ready if nothing was computed since the last synchronize()
+    if (sync_once && !outputs_pending) {
+        n_sync_skipped++;
+        return;
+    }
+
+    synchronize();
+}
+
+void llama_context::get_sync_stats(uint64_t * n_sync_out, uint64_t * n_skipped_out, uint64_t * t_sync_us_out) const {
+    if (n_sync_out)    { *n_sync_out    = n_sync; }
+    if (n_skipped_out) { *n_skipped_out = n_sync_skipped; }
+    if (t_sync_us_out) { *t_sync_us_out = t_sync_us; }
 }
 
 const llama_model & llama_context::get_model() const {
@@ -2155,6 +2177,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // the output copies are queued
+    outputs_pending = true;
+
     return 0;
 }
 
@@ -2698,6 +2723,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    // the output copies are queued
+    outputs_pending = true;
 
     return 0;
 }
@@ -3249,6 +3277,8 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+
+    outputs_pending = true;
 
     auto status = ggml_backend_sched_graph_compute_async(sched_res(), gf);
     if (status != GGML_STATUS_SUCCESS) {
@@ -4807,14 +4837,22 @@ void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
 
+void llama_synchronize_outputs(llama_context * ctx) {
+    ctx->synchronize_outputs();
+}
+
+void llama_get_sync_stats(const llama_context * ctx, uint64_t * n_sync, uint64_t * n_skipped, uint64_t * t_sync_us) {
+    ctx->get_sync_stats(n_sync, n_skipped, t_sync_us);
+}
+
 float * llama_get_logits(llama_context * ctx) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_logits();
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     float * res = nullptr;
 
@@ -4828,19 +4866,19 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
 }
 
 float * llama_get_embeddings(llama_context * ctx) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_embeddings();
 }
 
 float * llama_get_embeddings_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_embeddings_ith(i);
 }
 
 float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_embeddings_seq(seq_id);
 }
@@ -4900,19 +4938,19 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_embeddings_nextn();
 }
 
 float * llama_get_embeddings_nextn_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_embeddings_nextn_ith(i);
 }
 
 float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_embeddings_layer_inp(lid);
 }
@@ -4922,43 +4960,43 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_sampled_token_ith(i);
 }
 
 float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_sampled_probs_ith(i);
 }
 
 float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return ctx->get_sampled_logits_ith(i);
 }
 
 llama_token * llama_get_sampled_candidates_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return const_cast<llama_token *>(ctx->get_sampled_candidates_ith(i));
 }
 
 uint32_t llama_get_sampled_candidates_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return static_cast<uint32_t>(ctx->get_sampled_candidates_count(i));
 }
 
 uint32_t llama_get_sampled_logits_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return static_cast<uint32_t>(ctx->get_sampled_logits_count(i));
 }
 
 uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_outputs();
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
 }

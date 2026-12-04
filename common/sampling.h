@@ -71,6 +71,15 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // Returns that number of logits, 0 if the chain needs all the logits. n_suppress is the number of suppressed tokens of the vocabulary.
 size_t common_sampler_n_preselect(const common_params_sampling & params, size_t n_suppress);
 
+// True if the chain selects the token with the largest logit and nothing else (a greedy request, temp <= 0, no grammar,
+// no reasoning budget, no logit bias, no sampler that changes the order of the logits). The token is then the argmax of the logits.
+bool common_sampler_is_greedy(const struct common_sampler * gsmpl, const struct llama_model * model);
+
+// The caller registered a backend greedy sampler (llama_sampler_init_greedy) for the sequence, so common_sampler_sample()
+// returns the token the backend selected and leaves the candidates (common_sampler_get_candidates) untouched.
+// Only valid if common_sampler_is_greedy(); a row without a backend token falls back to the host as before.
+void common_sampler_set_backend_greedy(struct common_sampler * gsmpl, bool value);
+
 // Fills cur with the n largest logits and the tokens with a positive logit bias, in token order.
 void common_sampler_preselect(const float * logits, int32_t n_vocab, size_t n, const std::vector<llama_logit_bias> & logit_bias, std::vector<llama_token_data> & cur);
 

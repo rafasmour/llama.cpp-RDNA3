@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <cstdlib>
 #include <map>
 #include <vector>
 
@@ -59,6 +60,13 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+
+    // like synchronize(), for the readers of the decode outputs (logits, embeddings, sampled tokens, ...):
+    // does nothing if no graph was computed since the last synchronize(), see LLAMA_SPEC_NO_SINGLE_SYNC
+    void synchronize_outputs();
+
+    // synchronize() calls that waited / that the output readers skipped, and the time spent waiting
+    void get_sync_stats(uint64_t * n_sync, uint64_t * n_skipped, uint64_t * t_sync_us) const;
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -537,6 +545,19 @@ private:
 
     mutable int64_t t_compute_start_us = 0;
     mutable int64_t n_queued_tokens    = 0;
+
+    // a graph was computed (or output copies queued) since the last synchronize(), so the outputs may not be ready
+    bool outputs_pending = false;
+
+    // the output readers synchronize once per computed batch instead of once per read (LLAMA_SPEC_NO_SINGLE_SYNC=1 restores the latter)
+    const bool sync_once = [] {
+        const char * e = std::getenv("LLAMA_SPEC_NO_SINGLE_SYNC");
+        return !(e && *e && *e != '0');
+    }();
+
+    uint64_t n_sync         = 0;
+    uint64_t n_sync_skipped = 0;
+    uint64_t t_sync_us      = 0;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
     mutable int32_t n_eval   = 0; // number of eval calls
