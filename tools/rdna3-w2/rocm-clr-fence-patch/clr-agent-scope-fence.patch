@@ -1,0 +1,93 @@
+diff --git a/projects/clr/rocclr/device/rocm/rocvirtual.cpp b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
+index 830a15b..66ade0c 100644
+--- a/projects/clr/rocclr/device/rocm/rocvirtual.cpp
++++ b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
+@@ -1722,6 +1722,39 @@ static inline void writeMetadataPacketToRing(uint8_t* dst, const uint8_t* src,
+   }
+ }
+ 
++// HIP_GRAPH_AGENT_FENCE: returns |in| unchanged when the knob is 0 (stock).  Otherwise fills
++// |out| with a copy in which every INTERIOR kernel-dispatch packet (index 1 .. n-2) carries
++// agent-scope (mode 1) or no (mode 2, measurement only) acquire/release fences, and returns it.
++// First/last packet scopes are handled by the caller (system acquire / system release).
++// Barrier-AND and barrier-value packets are left alone.  The barrier bit is never touched.
++static const std::vector<uint32_t>& applyGraphInteriorFenceScope(
++    const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
++  const uint32_t mode = HIP_GRAPH_AGENT_FENCE;
++  if (mode == 0 || in.size() < 3) {
++    return in;
++  }
++  const uint16_t scope = (mode >= 2) ? HSA_FENCE_SCOPE_NONE : HSA_FENCE_SCOPE_AGENT;
++  constexpr uint16_t kScopeMask = (3u << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) |
++                                  (3u << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
++  const uint16_t scopeBits = (scope << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) |
++                             (scope << HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
++  out = in;
++  for (size_t i = 1; i + 1 < out.size(); ++i) {
++    const uint16_t hdr = static_cast<uint16_t>(out[i]);
++    const uint8_t type = extractAqlBits(hdr, HSA_PACKET_HEADER_TYPE, HSA_PACKET_HEADER_WIDTH_TYPE);
++    const uint8_t amdFormat = static_cast<uint8_t>((out[i] >> 16) & 0xFF);
++    const bool isKernel =
++        type == HSA_PACKET_TYPE_KERNEL_DISPATCH ||
++        (type == HSA_PACKET_TYPE_VENDOR_SPECIFIC &&
++         amdFormat == HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH);
++    if (!isKernel) {
++      continue;
++    }
++    out[i] = (out[i] & ~static_cast<uint32_t>(kScopeMask)) | scopeBits;
++  }
++  return out;
++}
++
+ // ================================================================================================
+ // Unified flat-buffer graph dispatch.  Reserves all N queue slots with a single wptr bump,
+ // then processes them in kPeriod-sized chunks: yield-until-free → memcpy → per-packet fixups
+@@ -1739,7 +1772,7 @@ static inline void writeMetadataPacketToRing(uint8_t* dst, const uint8_t* src,
+ //     previous consumption, so publish order is irrelevant and no packet-0-last dance is
+ //     needed.  The metadata ring uses the same NT-vs-MOVDIR64B split.
+ bool VirtualGPU::dispatchAqlPacketBatchFlat(const amd::AlignedVector64<uint8_t>& flatPacketData,
+-                                            const std::vector<uint32_t>& validFullHeaders,
++                                            const std::vector<uint32_t>& validFullHeadersIn,
+                                             amd::AccumulateCommand* vcmd, bool attach_signal,
+                                             bool pre_patched, bool blocking,
+                                             const std::vector<uint8_t>* flatMetadataData) {
+@@ -1747,6 +1780,9 @@ bool VirtualGPU::dispatchAqlPacketBatchFlat(const amd::AlignedVector64<uint8_t>&
+   static_assert(offsetof(hsa_kernel_dispatch_packet_t, kernel_object) ==
+                     offsetof(hsa_amd_ext_kernel_dispatch_packet_t, kernel_object),
+                 "kernel_object offset mismatch between base and ext dispatch packets");
++  std::vector<uint32_t> fenceScopedHeaders;
++  const std::vector<uint32_t>& validFullHeaders =
++      applyGraphInteriorFenceScope(validFullHeadersIn, fenceScopedHeaders);
+   if (vcmd == nullptr || flatPacketData.empty() || validFullHeaders.empty()) {
+     return false;
+   }
+@@ -1786,6 +1822,12 @@ bool VirtualGPU::dispatchAqlPacketBatchFlat(const amd::AlignedVector64<uint8_t>&
+        (firstSetup & 0xFF) == HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH);
+   const bool firstHeaderRequestedBarrier =
+       firstPacketIsKernel && ((firstHeader & kBarrierBit) != 0);
++  // HIP_GRAPH_AGENT_FENCE: the batch boundary stays host visible, so the first packet always
++  // acquires and the last packet always releases at system scope, as if a pending
++  // addSystemScope_ were set.  Interior packets were rewritten above.
++  if (HIP_GRAPH_AGENT_FENCE != 0) {
++    addSystemScope_ = true;
++  }
+   if (addSystemScope_) {
+     firstHeader &= ~(HSA_FENCE_SCOPE_AGENT << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE);
+     firstHeader |= (HSA_FENCE_SCOPE_SYSTEM << HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE);
+diff --git a/projects/clr/rocclr/utils/flags.hpp b/projects/clr/rocclr/utils/flags.hpp
+index 5caf9d7..fbbd0ad 100644
+--- a/projects/clr/rocclr/utils/flags.hpp
++++ b/projects/clr/rocclr/utils/flags.hpp
+@@ -171,6 +171,12 @@ release(uint, HIP_HOST_COHERENT, 0,                                           \
+ release(uint, AMD_OPT_FLUSH, 1,                                               \
+         "Kernel flush option , 0x0 = Use system-scope fence operations."      \
+         "0x1 = Use device-scope fence operations when possible.")             \
++release(uint, HIP_GRAPH_AGENT_FENCE, 0,                                     \
++        "Fence scope of interior kernel packets of a graph replay batch. "    \
++        "0 = stock. 1 = agent-scope acquire+release, first packet keeps "     \
++        "system acquire and last packet system release. "                     \
++        "2 = like 1 but no fences on interior packets (UNSAFE, measurement "  \
++        "only: finds the ceiling of removing cache maintenance).")            \
+ release(bool, AMD_DIRECT_DISPATCH, IS_LINUX,                                  \
+         "Enable direct kernel dispatch.")                                     \
+ release(uint, HIP_HIDDEN_FREE_MEM, 0,                                         \
