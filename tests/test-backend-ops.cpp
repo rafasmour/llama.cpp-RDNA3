@@ -17147,6 +17147,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [w2 mmq-int8-efficiency] register prefetch of the next weight tile in the RDNA3 MMQ for Q4_0 and IQ4_XS: several K iterations
+    // (K = 1024..4096), the 64/96/128 wide tiles and unaligned row counts (fallback tile), plus the expert matmuls.
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_IQ4_XS}) {
+        for (int n : {16, 33, 64, 96, 128, 512}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, n, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128,  n, 1024, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 8, false, 512, 256, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,  1000, 129, 1024));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER

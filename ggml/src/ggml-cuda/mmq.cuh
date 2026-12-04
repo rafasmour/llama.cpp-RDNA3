@@ -458,6 +458,14 @@ static __device__ __forceinline__ const block_t * ggml_cuda_mmq_x_row(
     }
 }
 
+// Register prefetch of the next weight tile for Q4_0 and IQ4_XS on RDNA3 (bit-identical, only the load schedule differs).
+// Compile with -DGGML_CUDA_MMQ_NO_EXTRA_PREFETCH to switch it off for an A/B build.
+#if defined(GGML_CUDA_MMQ_NO_EXTRA_PREFETCH)
+static constexpr bool ggml_cuda_mmq_extra_prefetch = false;
+#else
+static constexpr bool ggml_cuda_mmq_extra_prefetch = true;
+#endif // defined(GGML_CUDA_MMQ_NO_EXTRA_PREFETCH)
+
 #include "mmq-load-tiles.cuh"
 #include "mmq-vec-dot.cuh"
 
@@ -1082,6 +1090,71 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
             if (have_next) {
                 ggml_cuda_mmq_store_tiles_q8_0<type, J, fallback>(tile_x, qs_cache, d_cache);
+            }
+
+            __syncthreads();
+        }
+    } else if constexpr (ggml_cuda_mmq_extra_prefetch && prec_src1 == GGML_PREC_Q8 && I == 64 &&
+                         (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_XS) &&
+                         ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) == 128) {
+        // Same schedule as above for Q4_0 and IQ4_XS (also the fused gate/up IQ4_XS tile of the expert matmuls).
+        constexpr int qs_cache_size = I/nwarps;
+
+        load_tiles(x, x_gate, tile_x, offset_x + kb0_start, tile_x_i_max, stride_row_x);
+
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            {
+                const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                    tile_y[l] = by0[l];
+                }
+            }
+
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y, sum, 0);
+
+            __syncthreads();
+
+            {
+                const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                    tile_y[l] = by0[l];
+                }
+            }
+
+            __syncthreads();
+
+            int   qs_cache[qs_cache_size];
+            float d_cache[4];
+            const int  kb0_next  = kb0 + blocks_per_iter;
+            const bool have_next = kb0_next < kb0_stop;
+            if (have_next) {
+                if constexpr (type == GGML_TYPE_Q4_0) {
+                    ggml_cuda_mmq_prefetch_tiles_q4_0<type, J, fallback>(
+                        x, offset_x + kb0_next, tile_x_i_max, stride_row_x, qs_cache, d_cache);
+                } else {
+                    ggml_cuda_mmq_prefetch_tiles_iq4_xs<type, J, fallback, has_fusion>(
+                        x, x_gate, offset_x + kb0_next, tile_x_i_max, stride_row_x, qs_cache, d_cache);
+                }
+            }
+
+            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+
+            __syncthreads();
+
+            if (have_next) {
+                if constexpr (type == GGML_TYPE_Q4_0) {
+                    ggml_cuda_mmq_store_tiles_q4_0<type, J, fallback>(tile_x, qs_cache, d_cache);
+                } else {
+                    ggml_cuda_mmq_store_tiles_iq4_xs<type, J, fallback>(tile_x, qs_cache, d_cache);
+                }
             }
 
             __syncthreads();
