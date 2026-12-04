@@ -2446,6 +2446,50 @@ static int ggml_cuda_try_fuse_rms_norm_set_rows(ggml_backend_cuda_context * cuda
     return last - i;
 }
 
+// the Q rotation of a rotated KV cache folded into the fused norm + rope kernel, GGML_CUDA_NO_ROPE_FWHT_FUSION=1 turns it off
+static bool ggml_cuda_rope_fwht_fusion_disabled() {
+    static const bool disabled = getenv("GGML_CUDA_NO_ROPE_FWHT_FUSION") != nullptr;
+    return disabled;
+}
+
+// RMS_NORM, MUL, ROPE, RESHAPE, MUL_MAT (Hadamard hint, rows of the whole head) -> one kernel: the Q of build_attn with a rotated K cache
+// (the K chain is left to the K store fusions, which also quantize and store the rotated rows)
+static int ggml_cuda_try_fuse_rms_norm_mul_rope_fwht(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_rope_fwht_fusion_disabled() || cuda_ctx->curr_stream_no != 0 || i + 4 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor ** n = cgraph->nodes + i;
+    const ggml_tensor * rms_norm = n[0];
+    const ggml_tensor * mul      = n[1];
+    const ggml_tensor * rope     = n[2];
+    const ggml_tensor * mm       = n[4];
+    if (n[0]->op != GGML_OP_RMS_NORM || n[1]->op != GGML_OP_MUL || n[2]->op != GGML_OP_ROPE || n[3]->op != GGML_OP_RESHAPE ||
+            n[3]->src[0] != rope || !ggml_cuda_op_mul_mat_use_fwht(mm) || mm->src[1] != n[3]) {
+        return 0;
+    }
+    const int64_t ncols = rope->ne[0];
+    if (ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32 || (ncols != 128 && ncols != 256 && ncols != 512) ||
+            mm->src[0]->ne[0] != ncols || !ggml_is_contiguous(rope) || !ggml_is_contiguous(mm) || ggml_nelements(mm) != ggml_nelements(rope)) {
+        return 0;
+    }
+    // a K chain that stores into a quantized cache (RESHAPE, VIEW after the MUL_MAT) has its own fusion that also quantizes and stores
+    if (!ggml_cuda_kv_store_fusion_disabled() && i + 6 < cgraph->n_nodes && n[5]->op == GGML_OP_RESHAPE && n[5]->src[0] == mm &&
+            n[6]->op == GGML_OP_VIEW && n[6]->src[0] == n[5]) {
+        return 0;
+    }
+    if (!ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
+        return 0;
+    }
+    const ggml_op ops[]     = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+    const int     outputs[] = { i + 4 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops, outputs, 1) || !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 1, 3}}) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, outputs, 1)) {
+        return 0;
+    }
+    ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, n[0], n[1], n[2], nullptr, n[4]);
+    return 4;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2462,6 +2506,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_rms_norm_set_rows(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_fuse_rms_norm_mul_rope_fwht(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
