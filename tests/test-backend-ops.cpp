@@ -9915,6 +9915,62 @@ struct test_rms_norm2 : public test_case {
     }
 };
 
+// RMS_NORM2: shapes at the edges of the block sizes, under the name RMS_NORM2_EDGE
+struct test_rms_norm2_edge : public test_rms_norm2 {
+    using test_rms_norm2::test_rms_norm2;
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM2_EDGE";
+    }
+};
+
+// RMS_NORM2: an operand of the chain is itself a node of the chain, which the fused kernel
+// does not write. mode 0: r = mul1, 1: r = norm1, 2: w1 = norm1 (n = 1), 3: w2 = norm2 (n = 1), 4: w2 = mul1 (n = 1)
+struct test_rms_norm2_alias : public test_case {
+    const int64_t k;
+    const int64_t n;
+    const bool scale;
+    const int mode;
+
+    test_rms_norm2_alias(int64_t k, int64_t n, bool scale, int mode) : k(k), n(n), scale(scale), mode(mode) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(k, n, scale, mode);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM2_ALIAS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-7;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+        ggml_tensor * norm1 = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor * mul1  = ggml_mul(ctx, norm1, mode == 2 ? norm1 : w1);
+        ggml_tensor * y     = ggml_add(ctx, mul1, mode == 0 ? mul1 : mode == 1 ? norm1 : r);
+        if (scale) {
+            y = ggml_mul(ctx, y, s);
+        }
+        ggml_tensor * norm2 = ggml_rms_norm(ctx, y, 1e-6f);
+        ggml_tensor * z     = ggml_mul(ctx, norm2, mode == 3 ? norm2 : mode == 4 ? mul1 : w2);
+
+        ggml_tensor * out = ggml_add(ctx, y, z);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_rms_norm_mul_mat : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -14694,6 +14750,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_rms_norm2(k, 4, sc, GGML_TYPE_Q8_0,  0, 1, true));
             test_cases.emplace_back(new test_rms_norm2(k, 3, sc, GGML_TYPE_COUNT, 0, 1, false, 2));
             test_cases.emplace_back(new test_rms_norm2(k, 2, sc, GGML_TYPE_Q8_0,  0, 1, false, 3));
+        }
+    }
+
+    // RMS_NORM2 at the edges of the block sizes, and chains where an inner node is also an operand (must not be fused)
+    for (bool sc : { false, true }) {
+        for (int64_t k : {4, 132, 1028, 4100, 16384, 16388}) {
+            for (int64_t n : {1, 5}) {
+                test_cases.emplace_back(new test_rms_norm2_edge(k, n, sc, GGML_TYPE_COUNT));
+            }
+        }
+        test_cases.emplace_back(new test_rms_norm2_edge(16384, 3, sc, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_rms_norm2_edge(2560, 512, sc, GGML_TYPE_COUNT));
+        test_cases.emplace_back(new test_rms_norm2_edge(5376, 8, sc, GGML_TYPE_Q4_0));
+        for (int mode : {0, 1}) {
+            for (int64_t k : {256, 2560}) {
+                test_cases.emplace_back(new test_rms_norm2_alias(k, 4, sc, mode));
+            }
+        }
+        for (int mode : {2, 3, 4}) {
+            for (int64_t k : {256, 2560}) {
+                test_cases.emplace_back(new test_rms_norm2_alias(k, 1, sc, mode));
+            }
         }
     }
 

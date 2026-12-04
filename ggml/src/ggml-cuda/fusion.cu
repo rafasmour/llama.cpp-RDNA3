@@ -2251,6 +2251,12 @@ static int ggml_cuda_try_fuse_rms_norm2(ggml_backend_cuda_context * cuda_ctx, gg
     if (!ggml_can_fuse_subgraph(cgraph, i, n1 + 2, n1 == 4 ? ops4 : ops3, outputs, 2)) {
         return 0;
     }
+    // the kernel does not write norm1, mul1, norm2 (and the add before a scale): each must have one use, not be an operand of the chain too
+    for (int k = 0; k <= n1; k++) {
+        if (i + k != outputs[0] && ggml_node_get_use_count(cgraph, i + k) != 1) {
+            return 0;
+        }
+    }
     // A thread writes only values of the row it has read, after the reads (block barriers in between), so an output may take
     // the exact place of x or r (in-place add), but not overlap them otherwise.
     {
