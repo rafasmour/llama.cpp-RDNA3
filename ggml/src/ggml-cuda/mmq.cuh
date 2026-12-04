@@ -1094,10 +1094,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
             __syncthreads();
         }
-    } else if constexpr (ggml_cuda_mmq_extra_prefetch && prec_src1 == GGML_PREC_Q8 && I == 64 &&
+    } else if constexpr (ggml_cuda_mmq_extra_prefetch && prec_src1 == GGML_PREC_Q8 && I == 64 && J >= 32 &&
                          (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_XS) &&
                          ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) == 128) {
         // Same schedule as above for Q4_0 and IQ4_XS (also the fused gate/up IQ4_XS tile of the expert matmuls).
+        // Not for J = 16: the tile is so small that the prefetch only inflates the VGPR count there (Q4_0 182 -> 253, IQ4_XS spills).
         constexpr int qs_cache_size = I/nwarps;
 
         load_tiles(x, x_gate, tile_x, offset_x + kb0_start, tile_x_i_max, stride_row_x);
