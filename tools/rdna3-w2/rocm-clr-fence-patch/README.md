@@ -113,7 +113,8 @@ LD_LIBRARY_PATH wins. Check inside the image: `ldd $B0/llama-bench | grep amdhip
 Do not tag it llama-cpp-rocm:*; build-clr.sh refuses.
 
 Prep-wave checks done: `git apply --check` against a fresh sparse checkout of the pin;
-syntax-only compile of rocvirtual.cpp (see PR); `docker build --check` on the Dockerfile;
+syntax-only compile of rocvirtual.cpp (g++ -std=c++17 -fsyntax-only in the build image with
+stub X11/GL/EGL headers, which the image lacks: rc=0, no new warnings); `docker build --check` on the Dockerfile;
 `bash -n build-clr.sh`. The full CLR build was NOT run (cmake configure of CLR in the stock
 image stops at `find_package(OpenGL)`; the Dockerfile installs libgl-dev for that. Other
 missing packages are possible, see the note at the top of the Dockerfile).
