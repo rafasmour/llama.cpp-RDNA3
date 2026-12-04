@@ -3237,31 +3237,36 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+    if (ids != st.ids || (int64_t) st.count.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
 
-        st.used.assign(n_expert, false);
+        st.count.assign(n_expert, 0);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+                st.count[id]++;
             }
         }
 
         st.ids = ids;
     }
 
+    // the empty slots of the MoE cache take the most used experts, the copies below then read them from the cache
+    if (lctx->moe_cache) {
+        lctx->moe_cache->fill_experts(backend, src, st.count.data(), n_expert);
+    }
+
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
-        if (!st.used[first]) {
+        if (st.count[first] == 0) {
             first++;
             continue;
         }
         int64_t last = first;
-        while (last + 1 < n_expert && st.used[last + 1]) {
+        while (last + 1 < n_expert && st.count[last + 1] > 0) {
             last++;
         }
 

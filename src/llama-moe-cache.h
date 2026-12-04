@@ -69,6 +69,10 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // for large batches: upload the most used experts of the layer of w to the empty slots of the cache, all expert tensors of the layer
+    // counts[e] is the number of times expert e is selected, a layer gets at most its share of the slots
+    void fill_experts(ggml_backend_t backend, const ggml_tensor * w, const int32_t * counts, int64_t n_expert);
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
 private:

@@ -416,12 +416,12 @@ private:
     struct copy_experts_info {
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
-        std::vector<bool>    used;
+        std::vector<int32_t> count; // [n_expert] times each expert is selected by ids
 
         void reset() {
             ids = nullptr;
             ids_data.clear();
-            used.clear();
+            count.clear();
         }
     };
 
