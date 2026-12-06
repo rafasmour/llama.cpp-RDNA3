@@ -16,6 +16,12 @@
 #endif
 
 
+// row of gathered key i in the key cache, clamped to the cache: a bad index gives a wrong score, not a fault
+static __device__ __forceinline__ int64_t lightning_indexer_k_row(const int32_t * K_rows, int64_t i, int64_t n_k_rows) {
+    const int64_t r = K_rows[i];
+    return r < 0 ? 0 : (r >= n_k_rows ? n_k_rows - 1 : r);
+}
+
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_mma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
@@ -25,9 +31,10 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3, const int32_t * K_rows
+        int64_t nem3, const int32_t * K_rows, int64_t n_k_rows
     ) {
     GGML_UNUSED(K_rows); // the gathered keys are scored by the vec and tile kernels only
+    GGML_UNUSED(n_k_rows);
 
     constexpr int MMA_DIM = 16;
     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
@@ -197,7 +204,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3, const int32_t * K_rows
+        int64_t nem3, const int32_t * K_rows, int64_t n_k_rows
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -226,7 +233,7 @@ static __global__ void lightning_indexer_kernel_vec(
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             int i_kv = start_kv + k;
             if (i_kv < n_kv) {
-                const int64_t i_row = K_rows ? K_rows[i_kv] : i_kv;
+                const int64_t i_row = K_rows ? lightning_indexer_k_row(K_rows, i_kv, n_k_rows) : i_kv;
                 const float4 * k_base = (const float4 *) ((const char *) K + i_row*nbk2 + i_stream*nbk3);
                 k_reg_f[k] = k_base[i_lane];
             } else {
@@ -240,7 +247,7 @@ static __global__ void lightning_indexer_kernel_vec(
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             int i_kv = start_kv + k;
             if (i_kv < n_kv) {
-                const int64_t i_row = K_rows ? K_rows[i_kv] : i_kv;
+                const int64_t i_row = K_rows ? lightning_indexer_k_row(K_rows, i_kv, n_k_rows) : i_kv;
                 const void * k_base = (const void *) ((const char *) K + i_row*nbk2 + i_stream*nbk3);
                 dequantize_k(k_base, &k_reg_f[k], i_lane * 4);
             } else {
@@ -345,7 +352,7 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3, const int32_t * K_rows
+        int64_t nem3, const int32_t * K_rows, int64_t n_k_rows
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -379,7 +386,7 @@ static __global__ void lightning_indexer_kernel_tile(
         half2 lo = make_half2(0.0f, 0.0f);
         half2 hi = lo;
         if (start_kv + r < n_kv) {
-            const int64_t i_row = K_rows ? K_rows[start_kv + r] : start_kv + r;
+            const int64_t i_row = K_rows ? lightning_indexer_k_row(K_rows, start_kv + r, n_k_rows) : start_kv + r;
             const char * k_row = K + i_row*nbk2 + i_stream*nbk3;
             if constexpr (TYPE_K == GGML_TYPE_F16) {
                 lo = ((const half2 *) k_row)[2*c4 + 0];
@@ -502,7 +509,7 @@ static __global__ void lightning_indexer_kernel_tile(
             nbk1, k_nb2, k_nb3,                                                             \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3, rows_d                                                                    \
+            nem3, rows_d, n_k_rows                                                          \
         );                                                                                  \
     } else
 
@@ -549,8 +556,9 @@ static void lightning_indexer_launch(
     const int n_kv     = rows_d ? n_kv_rows : k->ne[2];
 
     // key row strides: a gathered key is a row of the 2-D source, one stream
-    const size_t k_nb2 = rows_d ? nbk1 : nbk2;
-    const size_t k_nb3 = rows_d ? 0    : nbk3;
+    const size_t  k_nb2    = rows_d ? nbk1 : nbk2;
+    const size_t  k_nb3    = rows_d ? 0    : nbk3;
+    const int64_t n_k_rows = rows_d ? nek1 : 0;
     GGML_ASSERT(!rows_d || (n_stream == 1 && n_embd == 128 && n_head == 4));
 
     const float *   q_d = (const float *)   q->data;
@@ -752,6 +760,25 @@ bool ggml_cuda_lightning_indexer_rows_supported(int device, const ggml_tensor * 
     }
     if (rows->type != GGML_TYPE_I32 || rows->ne[0] != get_rows->ne[1] || rows->ne[1] != 1 || rows->ne[2] != 1 ||
             rows->ne[3] != 1 || rows->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    // the kernel reads the rows and the cache in device memory
+    for (const ggml_tensor * t : { src0, rows }) {
+        if (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
+            return false;
+        }
+    }
+
+    // the kernel reads the rows and the cache while it writes the scores. Neither is a source of the indexer node, so the
+    // graph allocator may have given their memory to the scores: the device copy of an input is freed after its last
+    // reader, the GET_ROWS. ggml_cuda_check_fusion_memory_ranges skips such inputs (op NONE), so check here.
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const uintptr_t a0 = (uintptr_t) a->data;
+        const uintptr_t b0 = (uintptr_t) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    if (overlap(dst, rows) || overlap(dst, src0)) {
         return false;
     }
 
