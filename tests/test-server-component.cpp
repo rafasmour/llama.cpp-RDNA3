@@ -663,6 +663,89 @@ static void test_rerank_template(testing & t) {
 }
 
 //
+// reasoning_effort fallback (--reasoning-effort-fallback)
+//
+
+static void test_reasoning_effort_nearest(testing & t) {
+    const std::vector<std::string> qwen4 = {"low", "high", "xhigh"};
+    t.assert_equal("medium -> high (tie takes the higher)", std::string("high"),  reasoning_effort_nearest("medium",  qwen4));
+    t.assert_equal("minimal -> low",                        std::string("low"),   reasoning_effort_nearest("minimal", qwen4));
+    t.assert_equal("max -> xhigh",                          std::string("xhigh"), reasoning_effort_nearest("max",     qwen4));
+    t.assert_equal("supported level maps to itself",        std::string("low"),   reasoning_effort_nearest("low",     qwen4));
+    t.assert_equal("medium -> low without high",            std::string("low"),   reasoning_effort_nearest("medium",  {"low", "xhigh"}));
+    t.assert_equal("never maps to none",                    std::string("high"),  reasoning_effort_nearest("minimal", {"none", "high"}));
+    t.assert_equal("never maps to off",                     std::string("high"),  reasoning_effort_nearest("minimal", {"off", "high"}));
+    t.assert_equal("unknown level of the template skipped", std::string("high"),  reasoning_effort_nearest("medium",  {"turbo", "high"}));
+    t.assert_equal("unknown requested level",               std::string(""),      reasoning_effort_nearest("turbo",   qwen4));
+    t.assert_equal("none is not mapped",                    std::string(""),      reasoning_effort_nearest("none",    qwen4));
+    t.assert_equal("no supported level",                    std::string(""),      reasoning_effort_nearest("medium",  {}));
+}
+
+// end to end through oaicompat_chat_params_parse with a template that, like Qwen4, accepts only low/high/xhigh and
+// raises on other levels; its default level is low so that drop and nearest give different prompts
+static void test_reasoning_effort_fallback(testing & t) {
+    static const char * tmpl =
+        "{%- set effort = reasoning_effort | default('low') -%}"
+        "{%- if effort not in ['low', 'high', 'xhigh'] -%}"
+        "{{- raise_exception('unsupported reasoning_effort: ' + effort) -}}"
+        "{%- endif -%}"
+        "[effort={{ effort }}]"
+        "{%- for message in messages -%}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+
+    const auto run = [&](common_reasoning_effort_fallback mode, const std::string & effort, std::string & prompt) {
+        server_chat_params opt;
+        opt.use_jinja                 = true;
+        opt.prefill_assistant         = true;
+        opt.reasoning_format          = COMMON_REASONING_FORMAT_DEEPSEEK;
+        opt.tmpls                     = common_chat_templates_ptr(common_chat_templates_init(nullptr, tmpl));
+        opt.allow_image               = false;
+        opt.allow_audio               = false;
+        opt.allow_video               = false;
+        opt.reasoning_effort_fallback = mode;
+
+        json body = {
+            {"messages", json::array({ {{"role", "user"}, {"content", "Hello"}} })},
+            {"reasoning_effort", effort},
+        };
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        try {
+            json out = oaicompat_chat_params_parse(nullptr, body, opt, files, session);
+            prompt = out.at("prompt").get<std::string>();
+            return true;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    };
+
+    {
+        auto caps = common_chat_templates_get_caps(common_chat_templates_ptr(common_chat_templates_init(nullptr, tmpl)).get());
+        t.assert_true("template levels are low, high, xhigh",
+            caps.at("reasoning_effort_levels").get<std::vector<std::string>>() == std::vector<std::string>({"low", "high", "xhigh"}));
+        const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
+        t.assert_true("template rejects medium", std::find(rejected.begin(), rejected.end(), "medium") != rejected.end());
+    }
+
+    std::string prompt;
+    t.assert_true("error: medium is rejected", !run(COMMON_REASONING_EFFORT_FALLBACK_ERROR, "medium", prompt));
+    t.assert_true("error: high is accepted", run(COMMON_REASONING_EFFORT_FALLBACK_ERROR, "high", prompt));
+    t.assert_true("error: high renders high", prompt.find("[effort=high]") != std::string::npos);
+
+    t.assert_true("nearest: medium is accepted", run(COMMON_REASONING_EFFORT_FALLBACK_NEAREST, "medium", prompt));
+    t.assert_true("nearest: medium renders high", prompt.find("[effort=high]") != std::string::npos);
+    t.assert_true("nearest: minimal is accepted", run(COMMON_REASONING_EFFORT_FALLBACK_NEAREST, "minimal", prompt));
+    t.assert_true("nearest: minimal renders low", prompt.find("[effort=low]") != std::string::npos);
+    t.assert_true("nearest: max is accepted", run(COMMON_REASONING_EFFORT_FALLBACK_NEAREST, "max", prompt));
+    t.assert_true("nearest: max renders xhigh", prompt.find("[effort=xhigh]") != std::string::npos);
+    t.assert_true("nearest: xhigh is unchanged", run(COMMON_REASONING_EFFORT_FALLBACK_NEAREST, "xhigh", prompt));
+    t.assert_true("nearest: xhigh renders xhigh", prompt.find("[effort=xhigh]") != std::string::npos);
+
+    t.assert_true("drop: medium is accepted", run(COMMON_REASONING_EFFORT_FALLBACK_DROP, "medium", prompt));
+    t.assert_true("drop: medium renders the template default", prompt.find("[effort=low]") != std::string::npos);
+}
+
+//
 // server_decision_context::format_answer, 2 class scores (minicpm-ocr-jev)
 //
 
@@ -998,6 +1081,8 @@ int main(int argc, char ** argv) {
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("reasoning_effort_nearest",  test_reasoning_effort_nearest);
+    t.test("reasoning_effort_fallback", test_reasoning_effort_fallback);
 
     return t.summary();
 }

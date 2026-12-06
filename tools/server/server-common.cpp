@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <sstream>
@@ -25,6 +26,9 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <mutex>
+#include <set>
+#include <utility>
 #include <thread>
 
 #ifdef _WIN32
@@ -1485,6 +1489,53 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
 }
 
+// position on the reasoning effort scale, 0 for none/off, -1 for an unknown name
+static int reasoning_effort_rank(const std::string & level) {
+    static const std::vector<std::string> scale = { "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    if (level == "off") {
+        return 0; // same as none
+    }
+    const auto it = std::find(scale.begin(), scale.end(), level);
+    return it == scale.end() ? -1 : (int) (it - scale.begin());
+}
+
+std::string reasoning_effort_nearest(const std::string & want, const std::vector<std::string> & levels) {
+    const int want_rank = reasoning_effort_rank(want);
+    if (want_rank <= 0) {
+        return "";
+    }
+    std::string best;
+    int best_rank = -1;
+    int best_dist = 0;
+    for (const auto & level : levels) {
+        const int rank = reasoning_effort_rank(level);
+        if (rank <= 0) {
+            continue; // unknown, or turns reasoning off
+        }
+        const int dist = std::abs(rank - want_rank);
+        if (best_rank < 0 || dist < best_dist || (dist == best_dist && rank > best_rank)) {
+            best      = level;
+            best_rank = rank;
+            best_dist = dist;
+        }
+    }
+    return best;
+}
+
+// log each (requested, used) substitution once
+static void reasoning_effort_log_fallback(const std::string & requested, const std::string & used) {
+    static std::mutex mtx;
+    static std::set<std::pair<std::string, std::string>> logged;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (logged.insert({requested, used}).second) {
+        if (used.empty()) {
+            SRV_INF("reasoning_effort \"%s\" is not supported by the chat template, using the default level (--reasoning-effort-fallback drop)\n", requested.c_str());
+        } else {
+            SRV_INF("reasoning_effort \"%s\" is not supported by the chat template, using \"%s\" (--reasoning-effort-fallback nearest)\n", requested.c_str(), used.c_str());
+        }
+    }
+}
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
@@ -1664,9 +1715,26 @@ json oaicompat_chat_params_parse(
         } else if (!reasoning_effort.empty()) {
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
-                throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+                const std::string nearest = opt.reasoning_effort_fallback == COMMON_REASONING_EFFORT_FALLBACK_NEAREST
+                    ? reasoning_effort_nearest(reasoning_effort, levels) : std::string();
+                if (opt.reasoning_effort_fallback == COMMON_REASONING_EFFORT_FALLBACK_DROP) {
+                    // the server default (--reasoning-effort) if one is set, else the template default
+                    reasoning_effort_log_fallback(reasoning_effort, "");
+                    const auto def = opt.chat_template_kwargs.find("reasoning_effort");
+                    if (def != opt.chat_template_kwargs.end()) {
+                        inputs.chat_template_kwargs["reasoning_effort"] = def->second;
+                    } else {
+                        inputs.chat_template_kwargs.erase("reasoning_effort");
+                    }
+                } else if (!nearest.empty()) {
+                    reasoning_effort_log_fallback(reasoning_effort, nearest);
+                    inputs.chat_template_kwargs["reasoning_effort"] = json(nearest).dump();
+                } else {
+                    throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+                }
+            } else {
+                inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
             }
-            inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
     }
 

@@ -241,6 +241,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--reasoning-format FORMAT` | controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:<br/>- none: leaves thoughts unparsed in `message.content`<br/>- deepseek: puts thoughts in `message.reasoning_content`<br/>- deepseek-legacy: keeps `<think>` tags in `message.content` while also populating `message.reasoning_content`<br/>(default: auto)<br/>(env: LLAMA_ARG_THINK) |
 | `-rea, --reasoning [on\|off\|auto]` | Use reasoning/thinking in the chat ('on', 'off', or 'auto', default: 'auto' (detect from template))<br/>(env: LLAMA_ARG_REASONING) |
 | `--reasoning-effort LEVEL` | reasoning effort level given to the chat template: 'default' to keep the template default,<br/>or a level such as 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max' (default: default)<br/>(env: LLAMA_ARG_REASONING_EFFORT) |
+| `--reasoning-effort-fallback {error,nearest,drop}` | what to do when a request asks for a reasoning_effort level the chat template rejects:<br/>- error: answer with HTTP 400<br/>- nearest: use the closest level the template supports, the higher one on a tie (e.g. 'medium' -> 'high')<br/>- drop: ignore the requested level, the --reasoning-effort default (or else the template default) applies<br/>(default: error)<br/>(env: LLAMA_ARG_REASONING_EFFORT_FALLBACK) |
 | `--reasoning-budget N` | token budget for thinking: -1 for unrestricted, 0 for immediate end, N>0 for token budget (default: -1)<br/>(env: LLAMA_ARG_THINK_BUDGET) |
 | `--reasoning-budget-message MESSAGE` | message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)<br/>(env: LLAMA_ARG_THINK_BUDGET_MESSAGE) |
 | `--reasoning-preserve, --no-reasoning-preserve` | preserve reasoning trace in the full history, not just the last assistant message (default: enabled)<br/>compatible with certain templates having 'supports_preserve_reasoning' capability<br/>example: https://docs.z.ai/guides/capabilities/thinking-mode#preserved-thinking<br/>(env: LLAMA_ARG_REASONING_PRESERVE) |
@@ -1470,7 +1471,11 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `chat_template_kwargs`: Allows sending additional parameters to the json templating system. For example: `{"enable_thinking": false}`
 
-`reasoning_effort`: If `none`, reasoning/thinking is disabled. Otherwise, the value is made available to the jinja template.
+`reasoning_effort`: If `none`, reasoning/thinking is disabled. Otherwise, the value is made available to the jinja template. A level the template raises on (listed in `reasoning_effort_rejected` of `chat_template_caps` in `/props`) is answered with HTTP 400, unless the server runs with `--reasoning-effort-fallback`:
+- `nearest`: the closest level the template supports is used instead, on the scale `none` < `minimal` < `low` < `medium` < `high` < `xhigh` < `max`. On a tie the higher level wins, so `medium` becomes `high` for a template that only knows `low`, `high` and `xhigh`. A level that turns reasoning off (`none`, `off`) is never picked. A level not on the scale is still answered with HTTP 400.
+- `drop`: the requested level is ignored, the `--reasoning-effort` default (or else the template default) applies.
+
+Each substitution is logged once at INFO level. In a router preset (`--models-preset`), use the key `reasoning-effort-fallback = nearest`.
 
 `reasoning_format`: The reasoning format to be parsed. If set to `none`, it will output the raw generated text.
 
