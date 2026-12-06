@@ -9707,6 +9707,186 @@ struct test_topk_moe : public test_case {
     }
 };
 
+// router MUL_MAT -> softmax/sigmoid -> [bias] -> top-k -> get_rows -> [norm], the chain that a backend can run as one kernel
+// exact: a second chain gets the logits through SCALE 1, so it can not take the router fusion. The output is the difference
+// of the logits, ids and weights of the two chains, which must be zero.
+struct test_router_topk_fold : public test_case {
+    const int64_t n_embd;
+    const int64_t n_expert;
+    const int64_t n_tokens;
+    const int     n_expert_used;
+    const bool    sigmoid;
+    const bool    bias_probs;
+    const bool    with_norm;
+    const bool    exact;
+
+    ggml_tensor * w                {};
+    ggml_tensor * x                {};
+    ggml_tensor * exp_probs_b      {};
+    ggml_tensor * id_table         {};
+    ggml_tensor * logits           {};
+    ggml_tensor * selected_experts {};
+    ggml_tensor * weights          {};
+
+    test_router_topk_fold(int64_t n_embd = 2048, int64_t n_expert = 256, int64_t n_tokens = 1, int n_expert_used = 8,
+                          bool sigmoid = false, bool bias_probs = false, bool with_norm = true, bool exact = false) :
+        n_embd(n_embd), n_expert(n_expert), n_tokens(n_tokens), n_expert_used(n_expert_used), sigmoid(sigmoid),
+        bias_probs(bias_probs), with_norm(with_norm), exact(exact) {
+        GGML_ASSERT(n_tokens <= n_embd && n_expert_used <= n_expert);
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR8(n_embd, n_expert, n_tokens, n_expert_used, sigmoid, bias_probs, with_norm, exact);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROUTER_TOPK_FOLD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_err() override { return exact ? 0.0 : test_case::max_err(); }
+
+    void build_chain(ggml_context * ctx, ggml_tensor * lg, ggml_tensor *& ids, ggml_tensor *& wts) {
+        ggml_tensor * probs = sigmoid ? ggml_sigmoid(ctx, lg) : ggml_soft_max(ctx, lg);
+        ggml_tensor * selection_probs = bias_probs ? ggml_add(ctx, probs, exp_probs_b) : probs;
+
+        ids = ggml_argsort_top_k(ctx, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+        wts = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), ids); // [1, n_expert_used, n_tokens]
+
+        if (with_norm) {
+            wts = ggml_reshape_2d(ctx, wts, n_expert_used, n_tokens);
+            ggml_tensor * weights_sum = ggml_sum_rows(ctx, wts);
+            weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
+            wts = ggml_div(ctx, wts, weights_sum);
+            wts = ggml_reshape_3d(ctx, wts, 1, n_expert_used, n_tokens);
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_expert);
+        ggml_set_name(w, "gate_inp");
+        x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        exp_probs_b = nullptr;
+        if (bias_probs) {
+            exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
+            ggml_set_name(exp_probs_b, "exp_probs_b");
+        }
+
+        logits = ggml_mul_mat(ctx, w, x); // [n_expert, n_tokens]
+        ggml_set_name(logits, "logits");
+        build_chain(ctx, logits, selected_experts, weights);
+        ggml_set_name(selected_experts, "selected_experts");
+        ggml_set_name(weights, "weights");
+
+        if (!exact) {
+            return weights;
+        }
+
+        ggml_tensor * logits_ref = ggml_scale(ctx, ggml_mul_mat(ctx, w, x), 1.0f);
+        ggml_tensor * ids_ref = nullptr;
+        ggml_tensor * weights_ref = nullptr;
+        build_chain(ctx, logits_ref, ids_ref, weights_ref);
+
+        // the ids as F32: rows of a table that holds the expert index
+        id_table = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_expert);
+        ggml_set_name(id_table, "id_table");
+
+        ggml_tensor * d_logits  = ggml_sub(ctx, logits, logits_ref);
+        ggml_tensor * d_ids     = ggml_sub(ctx, ggml_get_rows(ctx, id_table, selected_experts), ggml_get_rows(ctx, id_table, ids_ref));
+        ggml_tensor * d_weights = ggml_sub(ctx, weights, weights_ref);
+
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, d_logits, ggml_nelements(d_logits)),
+                                             ggml_reshape_1d(ctx, d_ids, ggml_nelements(d_ids)), 0);
+        out = ggml_concat(ctx, out, ggml_reshape_1d(ctx, d_weights, ggml_nelements(d_weights)), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // not exact: every logit is a sum of terms that are exact in F32 in any order, and the logits of a token are a
+    // permutation of a grid with a step larger than all other terms, so all backends select the same experts
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(std::random_device{}());
+
+        if (exact) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t == id_table) {
+                    std::vector<float> table(n_expert);
+                    for (int64_t i = 0; i < n_expert; ++i) {
+                        table[i] = (float) i;
+                    }
+                    ggml_backend_tensor_set(t, table.data(), 0, ggml_nbytes(t));
+                } else if (t == exp_probs_b) {
+                    init_tensor_uniform(t, -0.01f, 0.01f);
+                } else if (t->op == GGML_OP_NONE && t->type == GGML_TYPE_F32) {
+                    init_tensor_uniform(t);
+                }
+            }
+            return;
+        }
+
+        const float step  = 1.0f / 64.0f;
+        const float noise = 1.0f / 1024.0f;
+        std::uniform_int_distribution<int> tri(-1, 1);
+
+        std::vector<float> wd(n_embd * n_expert);
+        std::vector<float> xd(n_embd * n_tokens);
+        std::vector<int>   perm(n_expert);
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t i = 0; i < n_expert; ++i) {
+                perm[i] = (int) i;
+            }
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (int64_t r = 0; r < n_expert; ++r) {
+                wd[r*n_embd + t] = (perm[r] - n_expert/2) * step;
+            }
+            for (int64_t c = 0; c < n_tokens; ++c) {
+                xd[t*n_embd + c] = c == t ? 1.0f : 0.0f;
+            }
+        }
+        for (int64_t r = 0; r < n_expert; ++r) {
+            for (int64_t c = n_tokens; c < n_embd; ++c) {
+                wd[r*n_embd + c] = tri(rng) * noise;
+            }
+        }
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            for (int64_t c = n_tokens; c < n_embd; ++c) {
+                xd[t*n_embd + c] = tri(rng) * noise;
+            }
+        }
+        ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(x, xd.data(), 0, ggml_nbytes(x));
+        if (exp_probs_b) {
+            init_tensor_uniform(exp_probs_b, -1e-5f, 1e-5f);
+        }
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (exact) {
+            return {};
+        }
+        return { logits, selected_experts, weights };
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (exact) {
+            double sum = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                sum += std::fabs(a[i]) + std::fabs(b[i]);
+            }
+            return sum;
+        }
+        // selected experts may come in any order
+        std::vector<float> a2(a, a + n);
+        std::vector<float> b2(b, b + n);
+        std::sort(a2.begin(), a2.end());
+        std::sort(b2.begin(), b2.end());
+        return nmse(a2.data(), b2.data(), n);
+    }
+};
+
 struct test_moe_reduce : public test_case {
     const int64_t n_embd;
     const int64_t n_expert_used;
@@ -16954,6 +17134,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    // router mat-vec in the top-k launch: compare with the CPU, and bit for bit with the unfused mat-vec
+    for (bool exact : {false, true}) {
+        for (int64_t n_expert : {128, 256}) {
+            for (bool sigmoid : {false, true}) {
+                for (bool bias_probs : {false, true}) {
+                    for (int64_t n_tok : {1, 2, 4, 5}) {
+                        test_cases.emplace_back(new test_router_topk_fold(2048, n_expert, n_tok, 8, sigmoid, bias_probs, true, exact));
+                    }
+                }
+            }
+        }
+        test_cases.emplace_back(new test_router_topk_fold(2048, 256, 1, 8, false, false, false, exact));
+        test_cases.emplace_back(new test_router_topk_fold(2048, 160, 1, 16, true, true, true, exact)); // not a top-k moe size
+        test_cases.emplace_back(new test_router_topk_fold(896, 128, 2, 8, false, false, true, exact)); // 224 threads
+        test_cases.emplace_back(new test_router_topk_fold(64, 64, 1, 4, false, false, true, exact));   // one warp
+        test_cases.emplace_back(new test_router_topk_fold(64, 64, 2, 4, false, false, true, exact));   // one warp, 2 tokens: not folded
     }
 
     // the sum is adjusted with an additive bias instead of a lower clamp (DeepSeek-V4.1)
