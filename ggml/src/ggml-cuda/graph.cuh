@@ -34,6 +34,11 @@ struct ggml_cuda_graph_instance {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters;
 #endif
+#ifdef GGML_USE_HIP
+    // node type and kernel function of each node of the graph the executable was instantiated from, in node order.
+    // hipGraphExecUpdate can crash on the host instead of failing when they change, so it is only called when they match
+    std::vector<const void *> topology;
+#endif
 
     operator cudaGraphExec_t() const { return handle; }
 };
