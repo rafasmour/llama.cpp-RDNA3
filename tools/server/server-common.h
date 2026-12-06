@@ -404,7 +404,14 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    common_reasoning_effort_fallback reasoning_effort_fallback = COMMON_REASONING_EFFORT_FALLBACK_ERROR;
 };
+
+// closest reasoning effort level to `want` among `levels`, on the scale none/off < minimal < low < medium < high < xhigh < max
+// on a tie the higher level wins (medium -> high when both low and high are supported)
+// a level that turns reasoning off (none/off) is never returned
+// returns an empty string when `want` is not on the scale, is none/off itself, or no level of `levels` is on the scale
+std::string reasoning_effort_nearest(const std::string & want, const std::vector<std::string> & levels);
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);

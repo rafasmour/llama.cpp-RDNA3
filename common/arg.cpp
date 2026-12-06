@@ -3800,6 +3800,25 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_EFFORT"));
     add_opt(common_arg(
+        {"--reasoning-effort-fallback"}, "{error,nearest,drop}",
+        "what to do when a request asks for a reasoning_effort level the chat template rejects:\n"
+        "- error: answer with HTTP 400\n"
+        "- nearest: use the closest level the template supports, the higher one on a tie (e.g. 'medium' -> 'high')\n"
+        "- drop: ignore the requested level, the --reasoning-effort default (or else the template default) applies\n"
+        "(default: error)",
+        [](common_params & params, const std::string & value) {
+            if (value == "error") {
+                params.reasoning_effort_fallback = COMMON_REASONING_EFFORT_FALLBACK_ERROR;
+            } else if (value == "nearest") {
+                params.reasoning_effort_fallback = COMMON_REASONING_EFFORT_FALLBACK_NEAREST;
+            } else if (value == "drop") {
+                params.reasoning_effort_fallback = COMMON_REASONING_EFFORT_FALLBACK_DROP;
+            } else {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_EFFORT_FALLBACK"));
+    add_opt(common_arg(
         {"--reasoning-budget"}, "N",
         "token budget for thinking: -1 for unrestricted, 0 for immediate end, N>0 for token budget (default: -1)",
         [](common_params & params, int value) {
