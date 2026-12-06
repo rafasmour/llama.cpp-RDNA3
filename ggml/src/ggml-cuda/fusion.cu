@@ -2633,13 +2633,22 @@ static int ggml_cuda_try_fuse_hc_post_gate3(ggml_backend_cuda_context * cuda_ctx
 }
 
 // Qwen4 QSA: GET_ROWS of the pooled keys in the key cache, RESHAPE, LIGHTNING_INDEXER -> the indexer reads the keys from the
-// cache rows, the f32 copy of all pooled keys is not made. GGML_CUDA_NO_LI_GATHER_FUSION=1 turns it off.
+// cache rows, the f32 copy of all pooled keys is not made.
+// Off by default: GGML_CUDA_LI_GATHER_FUSION=1 turns it on, GGML_CUDA_NO_LI_GATHER_FUSION=1 turns it off.
+#ifndef GGML_CUDA_LI_GATHER_FUSION_DEFAULT
+#    define GGML_CUDA_LI_GATHER_FUSION_DEFAULT 0
+#endif // GGML_CUDA_LI_GATHER_FUSION_DEFAULT
+
 static int ggml_cuda_try_fuse_li_gather(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static const bool disabled = [] {
-        const char * env = getenv("GGML_CUDA_NO_LI_GATHER_FUSION");
-        return env != nullptr && strcmp(env, "0") != 0;
+    static const bool enabled = [] {
+        const char * off = getenv("GGML_CUDA_NO_LI_GATHER_FUSION");
+        if (off != nullptr && strcmp(off, "0") != 0) {
+            return false;
+        }
+        const char * on = getenv("GGML_CUDA_LI_GATHER_FUSION");
+        return on != nullptr ? strcmp(on, "0") != 0 : GGML_CUDA_LI_GATHER_FUSION_DEFAULT != 0;
     }();
-    if (disabled || cuda_ctx->curr_stream_no != 0 || i + 2 >= cgraph->n_nodes) {
+    if (!enabled || cuda_ctx->curr_stream_no != 0 || i + 2 >= cgraph->n_nodes) {
         return 0;
     }
     ggml_tensor ** n = cgraph->nodes + i;
