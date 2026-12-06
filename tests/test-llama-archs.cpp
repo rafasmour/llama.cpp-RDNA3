@@ -19,6 +19,7 @@
 #include <memory>
 #include <random>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -179,6 +180,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --draft-vocab            Check the reduced draft LM head (vocab_subset) against the full head (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1996,6 +1998,155 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// reduced draft LM head (llama_context_params::vocab_subset): a context with a token id list must give the logits of the
+// full head on the listed ids (and the end-of-generation ids) and -inf on every other id (CPU only)
+static int test_draft_vocab(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    // the default selection is the archs whose draft/MTP heads go through build_lora_mm()
+    const std::string filter = arch_filter.empty() ? "^(llama|qwen35|qwen35moe|qwen4exp)$" : arch_filter;
+
+    const uint32_t n_tokens = 24;
+
+    size_t max_arch_name_length = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
+    }
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%6s|%s\n";
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    LOG(template_row.c_str(), "Model arch.", "Config", "Status");
+
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        if (encode || arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe && !moe_implemented(arch)) {
+                continue;
+            }
+            if (!moe && moe_mandatory(arch)) {
+                continue;
+            }
+            n_tests++;
+            LOG("|%*s|%6s|", (int) max_arch_name_length, llama_arch_name(arch), moe ? "MoE" : "Dense");
+
+            std::string status;
+            try {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 4);
+                if (arch == LLM_ARCH_BAILINGMOE3) {
+                    GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
+                }
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+
+                const llama_vocab * vocab   = llama_model_get_vocab(model.get());
+                const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+
+                // unsorted, with a duplicate; ids 0 and every third id up to n_vocab/2 are listed, the upper half is not
+                std::vector<llama_token> list;
+                for (int32_t id = (n_vocab/2 / 3)*3; id >= 0; id -= 3) {
+                    list.push_back(id);
+                }
+                list.push_back(0);
+
+                std::set<int32_t> computed(list.begin(), list.end());
+                for (int32_t id = 0; id < n_vocab; ++id) {
+                    if (llama_vocab_is_eog(vocab, id)) {
+                        computed.insert(id);
+                    }
+                }
+
+                llama_context_params cparams = llama_context_default_params();
+                cparams.n_ctx           = 0;
+                cparams.n_ubatch        = 64;
+                cparams.n_threads       = 4;
+                cparams.n_threads_batch = 4;
+                llama_context_ptr ctx_full(llama_init_from_model(model.get(), cparams));
+                cparams.vocab_subset   = list.data();
+                cparams.n_vocab_subset = list.size();
+                llama_context_ptr ctx_list(llama_init_from_model(model.get(), cparams));
+                if (!ctx_full || !ctx_list) {
+                    throw std::runtime_error("failed to create the contexts");
+                }
+
+                const std::vector<llama_token> tokens = get_tokens(n_tokens, n_vocab, seed);
+                const std::vector<float> full = get_logits(model.get(), ctx_full.get(), tokens);
+                const std::vector<float> part = get_logits(model.get(), ctx_list.get(), tokens);
+
+                size_t n_bad = 0;
+                size_t n_inf = 0;
+                double worst = 0.0;
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    for (int32_t t = 0; t < n_vocab; ++t) {
+                        const float f = full[(size_t) i*n_vocab + t];
+                        const float p = part[(size_t) i*n_vocab + t];
+                        if (computed.count(t)) {
+                            // a listed id gets exact logits: same weights (a byte copy of the rows), same kernel
+                            const double d = std::fabs((double) p - f)/(1.0 + std::fabs((double) f));
+                            worst = std::max(worst, d);
+                            n_bad += d > 1e-4;
+                        } else {
+                            n_inf += p == -INFINITY;
+                            n_bad += p != -INFINITY && p != f; // p == f: the head was not reduced (full head fallback)
+                        }
+                    }
+                }
+                char buf[96];
+                if (n_bad > 0) {
+                    n_failed++;
+                    snprintf(buf, sizeof(buf), "\033[1;31mFAIL\033[0m (%zu logits differ, worst listed %.2e)", n_bad, worst);
+                } else if (n_inf == 0) {
+                    snprintf(buf, sizeof(buf), "\033[1;33mSKIP\033[0m (no reducible head, full head used)");
+                } else {
+                    snprintf(buf, sizeof(buf), "\033[1;32mOK\033[0m (listed %zu of %d ids, worst %.2e)", computed.size(), n_vocab, worst);
+                }
+                status = buf;
+            } catch (const std::exception & err) {
+                n_failed++;
+                status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+            }
+            LOG("%s\n", status.c_str());
+        }
+    }
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2035,6 +2186,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool draft_vocab = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2114,6 +2266,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--draft-vocab") == 0) {
+            draft_vocab = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2134,6 +2288,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (draft_vocab) {
+            return test_draft_vocab(arch_filter, seed, stdev, verbosity);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
