@@ -7,6 +7,7 @@
 #include "fwht.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mmsm.cuh"
 #include "mmsk.cuh"
 #include "mmq.cuh"
@@ -2446,6 +2447,35 @@ static int ggml_cuda_try_fuse_rms_norm_set_rows(ggml_backend_cuda_context * cuda
     return last - i;
 }
 
+// Qwen4 QSA: GET_ROWS of the pooled keys in the key cache, RESHAPE, LIGHTNING_INDEXER -> the indexer reads the keys from the
+// cache rows, the f32 copy of all pooled keys is not made. GGML_CUDA_NO_LI_GATHER_FUSION=1 turns it off.
+static int ggml_cuda_try_fuse_li_gather(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = [] {
+        const char * env = getenv("GGML_CUDA_NO_LI_GATHER_FUSION");
+        return env != nullptr && strcmp(env, "0") != 0;
+    }();
+    if (disabled || cuda_ctx->curr_stream_no != 0 || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor ** n = cgraph->nodes + i;
+    if (n[0]->op != GGML_OP_GET_ROWS || n[1]->op != GGML_OP_RESHAPE || n[1]->src[0] != n[0] ||
+            n[2]->op != GGML_OP_LIGHTNING_INDEXER || n[2]->src[1] != n[1] || n[2]->src[0] == n[1] || n[2]->src[2] == n[1] || n[2]->src[3] == n[1]) {
+        return 0;
+    }
+    // the GET_ROWS result and its reshape have no other consumer and are no graph outputs
+    const ggml_op ops[]     = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_LIGHTNING_INDEXER };
+    const int     outputs[] = { i + 2 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outputs, 1) ||
+            !ggml_cuda_lightning_indexer_rows_supported(cuda_ctx->device, n[2], n[0])) {
+        return 0;
+    }
+    ggml_cuda_op_lightning_indexer_rows(*cuda_ctx, n[2], n[0]);
+    return 2;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2453,6 +2483,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_GET_ROWS) {
+        if (int n = ggml_cuda_try_fuse_li_gather(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT) {
         if (int n = ggml_cuda_try_fuse_fwht_set_rows(cuda_ctx, cgraph, i)) {
