@@ -378,6 +378,9 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 # flash attention must not depend on the data of masked KV cells (run on the device, not part of ctest)
 llama_build(test-fattn-masked.cpp LINK ggml Threads::Threads)
 
+# fused gather + lightning indexer with the scores over the row indices (run on the device, not part of ctest)
+llama_build(test-li-gather-alias.cpp LINK ggml Threads::Threads)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
