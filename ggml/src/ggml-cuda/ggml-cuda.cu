@@ -3326,6 +3326,32 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+#ifdef GGML_USE_HIP
+// node type and kernel function (nullptr for other node types) of every node of a captured graph, in node order
+static std::vector<const void *> ggml_cuda_graph_get_topology(cudaGraph_t cuda_graph) {
+    size_t n_nodes = 0;
+    CUDA_CHECK(hipGraphGetNodes(cuda_graph, nullptr, &n_nodes));
+    std::vector<hipGraphNode_t> nodes(n_nodes);
+    if (n_nodes > 0) {
+        CUDA_CHECK(hipGraphGetNodes(cuda_graph, nodes.data(), &n_nodes));
+    }
+    std::vector<const void *> topology(2*n_nodes);
+    for (size_t i = 0; i < n_nodes; ++i) {
+        hipGraphNodeType type;
+        CUDA_CHECK(hipGraphNodeGetType(nodes[i], &type));
+        const void * func = nullptr;
+        if (type == hipGraphNodeTypeKernel) {
+            hipKernelNodeParams params = {};
+            CUDA_CHECK(hipGraphKernelNodeGetParams(nodes[i], &params));
+            func = params.func;
+        }
+        topology[2*i + 0] = (const void *) (uintptr_t) type;
+        topology[2*i + 1] = func;
+    }
+    return topology;
+}
+#endif // GGML_USE_HIP
+
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
@@ -3341,6 +3367,25 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
 #else
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+
+#ifdef GGML_USE_HIP
+    // a capture with other kernels or nodes (e.g. a verify batch of another size with speculative decoding) can crash
+    // hipGraphExecUpdate on the host instead of returning hipErrorGraphExecUpdateFailure, re-instantiate instead
+    std::vector<const void *> topology = ggml_cuda_graph_get_topology(cuda_graph);
+    if (instance.topology != topology) {
+        static std::atomic<uint64_t> n_reinstantiated{0};
+        const uint64_t n = n_reinstantiated.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (ggml_cuda_graph_debug_enabled()) {
+            GGML_LOG_DEBUG("%s: graph topology changed (%zu -> %zu nodes), re-instantiating HIP graph (%llu so far)\n",
+                __func__, instance.topology.size()/2, topology.size()/2, (unsigned long long) n);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(instance));
+        instance.handle = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        instance.topology = std::move(topology);
+        return;
+    }
+#endif // GGML_USE_HIP
 
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
@@ -3390,6 +3435,9 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+#ifdef GGML_USE_HIP
+        graph->instances[idx].topology = ggml_cuda_graph_get_topology(cuda_graph);
+#endif // GGML_USE_HIP
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
