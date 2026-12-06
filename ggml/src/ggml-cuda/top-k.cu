@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include <cstring>
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -46,6 +47,20 @@ using namespace cub;
 #        define GGML_CUDA_TOP_K_SELECT_MAX_K 0
 #    endif
 #endif // GGML_CUDA_TOP_K_SELECT_MAX_K
+
+// one block per row for few long rows, instead of the ten launches of the radix path: 1 enables it, not measured outside HIP
+#ifndef GGML_CUDA_TOP_K_ONEBLOCK
+#    if defined(GGML_USE_HIP)
+#        define GGML_CUDA_TOP_K_ONEBLOCK 1
+#    else
+#        define GGML_CUDA_TOP_K_ONEBLOCK 0
+#    endif
+#endif // GGML_CUDA_TOP_K_ONEBLOCK
+
+// at most this many rows take the one block path, GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS overrides, GGML_CUDA_TOP_K_NO_ONEBLOCK=1 disables
+#ifndef GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS
+#    define GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS 8
+#endif // GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS
 
 // max rows for the per-row DeviceTopK / CUB argsort path before switching to radix / bitonic
 #ifndef GGML_CUDA_TOP_K_NROWS_THRESHOLD
@@ -425,6 +440,219 @@ static void top_k_select_cuda(
     }
 }
 
+// One block per row: the radix select of top_k_radix_cuda in a single launch, with the same selection: the elements above
+// the k-th largest key, and of those equal to it the lowest columns, so the index sets are identical. The greater
+// elements are written in column order, the ties after them, again in column order.
+// The row is read in tiles of 1024 columns, thread t owns column i*1024 + t of tile i. With C_MAX > 0 the keys of the
+// row stay in registers for all passes (rows of up to C_MAX tiles), C_MAX == 0 reads them again in every pass.
+// The 8 bit histogram of a pass has one copy per lane (padded, so equal digits of a warp are in different banks), the
+// bin of the k-th largest key is found by a suffix scan of the digit counts.
+#define TOP_K_ONEBLOCK_THREADS 1024
+
+template<int C_MAX>
+static __global__ void __launch_bounds__(TOP_K_ONEBLOCK_THREADS) top_k_oneblock(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        const int ncols,
+        const int k) {
+    constexpr int BLOCK_SIZE  = TOP_K_ONEBLOCK_THREADS;
+    constexpr int NBINS       = 256;
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = BLOCK_SIZE / warp_size;
+    constexpr int NCOPIES     = warp_size < 32 ? warp_size : 32;
+    constexpr int COPY_STRIDE = NBINS + 1;
+    constexpr int SCAN_WARPS  = NBINS / warp_size;
+    static_assert(nwarps % 4 == 0, "the per warp counts are read four at a time");
+
+    __shared__ int histogram[NCOPIES*COPY_STRIDE];
+    __shared__ int warp_sums[SCAN_WARPS];
+    __shared__ __align__(16) int warp_counts[2][nwarps];
+    __shared__ int selected[2];
+
+    const int tid   = threadIdx.x;
+    const int lane  = tid % warp_size;
+    const int warp  = tid / warp_size;
+    const int nt    = (ncols + BLOCK_SIZE - 1) / BLOCK_SIZE; // tiles of the row
+
+    const float * row_src = src + (size_t) blockIdx.x * ncols;
+    int *         row_dst = dst + (size_t) blockIdx.x * k;
+
+    uint32_t keys[C_MAX > 0 ? C_MAX : 1];
+    if constexpr (C_MAX > 0) {
+#pragma unroll
+        for (int i = 0; i < C_MAX; ++i) {
+            const int col = i*BLOCK_SIZE + tid;
+            keys[i] = (i < nt && col < ncols) ? top_k_float_to_ordered(row_src[col]) : 0u;
+        }
+    }
+
+    uint32_t prefix      = 0;
+    uint32_t prefix_mask = 0;
+    int      rank        = k; // the rank of the k-th largest key among the keys of the prefix
+
+#pragma unroll 1
+    for (int shift = 32 - 8; shift >= 0; shift -= 8) {
+        for (int i = tid; i < NCOPIES*COPY_STRIDE; i += BLOCK_SIZE) {
+            histogram[i] = 0;
+        }
+        __syncthreads();
+
+        int * hist = histogram + (lane % NCOPIES)*COPY_STRIDE;
+        if constexpr (C_MAX > 0) {
+#pragma unroll
+            for (int i = 0; i < C_MAX; ++i) {
+                if (i < nt && i*BLOCK_SIZE + tid < ncols && (keys[i] & prefix_mask) == prefix) {
+                    atomicAdd(&hist[(keys[i] >> shift) & (NBINS - 1)], 1);
+                }
+            }
+        } else {
+            for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+                const uint32_t key = top_k_float_to_ordered(row_src[col]);
+                if ((key & prefix_mask) == prefix) {
+                    atomicAdd(&hist[(key >> shift) & (NBINS - 1)], 1);
+                }
+            }
+        }
+        __syncthreads();
+
+        // thread t scans the bin 255 - t, so the inclusive prefix of the threads is the count of the keys of this bin and above
+        int count = 0;
+        int incl  = 0;
+        if (tid < NBINS) {
+#pragma unroll
+            for (int c = 0; c < NCOPIES; ++c) {
+                count += histogram[c*COPY_STRIDE + (NBINS - 1 - tid)];
+            }
+            incl = count;
+#pragma unroll
+            for (int offset = 1; offset < warp_size; offset <<= 1) {
+                const int y = ggml_cuda_shfl_up(incl, offset, warp_size);
+                incl += lane >= offset ? y : 0;
+            }
+            if (lane == warp_size - 1) {
+                warp_sums[warp] = incl;
+            }
+        }
+        __syncthreads();
+        if (tid < NBINS) {
+            for (int w = 0; w < warp; ++w) {
+                incl += warp_sums[w];
+            }
+            const int excl = incl - count;
+            // the bin that holds the rank-th largest key: the keys above it are fewer than the rank, with it they are not
+            if (excl < rank && rank <= incl) {
+                selected[0] = NBINS - 1 - tid;
+                selected[1] = rank - excl;
+            }
+        }
+        __syncthreads();
+
+        prefix      |= (uint32_t) selected[0] << shift;
+        prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        rank         = selected[1];
+    }
+
+    // prefix is the k-th largest key, rank of the elements equal to it are taken, the others above it are all taken
+    const int n_greater = k - rank;
+    int pos_greater = 0;
+    int pos_tie     = 0;
+
+    const ggml_cuda_thread_mask_t lane_mask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+
+    // writes the greater elements and the ties of tile t, returns whether the selection is complete, the same in all threads
+    auto write_tile = [&](const int t, const uint32_t key) -> bool {
+        const int  col     = t*BLOCK_SIZE + tid;
+        const bool valid   = col < ncols;
+        const bool greater = valid && key >  prefix;
+        const bool tie     = valid && key == prefix;
+
+        const ggml_cuda_thread_mask_t m_greater = ggml_cuda_ballot(greater);
+        const ggml_cuda_thread_mask_t m_tie     = ggml_cuda_ballot(tie);
+        const int lane_greater = ggml_cuda_popc(m_greater & lane_mask);
+        const int lane_tie     = ggml_cuda_popc(m_tie     & lane_mask);
+
+        // the counts of the tile are exchanged through a buffer per parity of the tile: a warp that has passed the barrier
+        // of the next tile has not written this buffer again before every warp has read it
+        int * counts = warp_counts[t & 1];
+        if (lane == 0) {
+            counts[warp] = ggml_cuda_popc(m_greater) | (ggml_cuda_popc(m_tie) << 16);
+        }
+        __syncthreads();
+
+        int before = 0; // the counts of the warps in front of this one
+        int total  = 0; // the counts of the tile
+#pragma unroll
+        for (int w4 = 0; w4 < nwarps/4; ++w4) {
+            const int4 c = ((const int4 *) counts)[w4];
+            before += (4*w4 + 0 < warp ? c.x : 0) + (4*w4 + 1 < warp ? c.y : 0) + (4*w4 + 2 < warp ? c.z : 0) + (4*w4 + 3 < warp ? c.w : 0);
+            total  += c.x + c.y + c.z + c.w;
+        }
+
+        if (greater) {
+            row_dst[pos_greater + (before & 0xFFFF) + lane_greater] = col;
+        }
+        if (tie) {
+            const int pos = pos_tie + (before >> 16) + lane_tie;
+            if (pos < rank) {
+                row_dst[n_greater + pos] = col;
+            }
+        }
+        pos_greater += total & 0xFFFF;
+        pos_tie     += total >> 16;
+
+        return pos_greater >= n_greater && pos_tie >= rank;
+    };
+
+    if constexpr (C_MAX > 0) {
+        // no early exit out of the unrolled loop: the keys must stay in registers
+        bool done = false;
+#pragma unroll
+        for (int i = 0; i < C_MAX; ++i) {
+            if (!done && i < nt) {
+                done = write_tile(i, keys[i]);
+            }
+        }
+    } else {
+        for (int t = 0; t < nt; ++t) {
+            const int col = t*BLOCK_SIZE + tid;
+            if (write_tile(t, col < ncols ? top_k_float_to_ordered(row_src[col]) : 0u)) {
+                return;
+            }
+        }
+    }
+}
+
+static void top_k_oneblock_cuda(
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    const int ntiles = (ncols + TOP_K_ONEBLOCK_THREADS - 1) / TOP_K_ONEBLOCK_THREADS;
+    const dim3 grid((unsigned int) nrows);
+
+    if (ntiles <= 4) {
+        top_k_oneblock<4><<<grid, TOP_K_ONEBLOCK_THREADS, 0, stream>>>(src, dst, ncols, k);
+    } else if (ntiles <= 16) {
+        top_k_oneblock<16><<<grid, TOP_K_ONEBLOCK_THREADS, 0, stream>>>(src, dst, ncols, k);
+    } else if (ntiles <= 48) {
+        top_k_oneblock<48><<<grid, TOP_K_ONEBLOCK_THREADS, 0, stream>>>(src, dst, ncols, k);
+    } else {
+        top_k_oneblock<0><<<grid, TOP_K_ONEBLOCK_THREADS, 0, stream>>>(src, dst, ncols, k);
+    }
+}
+
+static bool top_k_oneblock_enabled(int64_t ncols, int64_t nrows, int64_t k) {
+    static const bool disabled = [] {
+        const char * env = getenv("GGML_CUDA_TOP_K_NO_ONEBLOCK");
+        return env != nullptr && strcmp(env, "0") != 0;
+    }();
+    static const int64_t max_rows = [] {
+        const char * env = getenv("GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS");
+        return env != nullptr ? (int64_t) atoi(env) : (int64_t) GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS;
+    }();
+
+    // short rows are sorted, small k is selected by rounds of a block maximum
+    return GGML_CUDA_TOP_K_ONEBLOCK && !disabled && nrows <= max_rows &&
+        ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && k > GGML_CUDA_TOP_K_SELECT_MAX_K && k <= ncols;
+}
+
 // long rows without a sort: by selection for small k, else by radix passes
 static void top_k_long_rows_cuda(
         ggml_cuda_pool & pool,
@@ -499,6 +727,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
             return;
         }
+    }
+
+    if (top_k_oneblock_enabled(ncols, nrows, k)) {
+        top_k_oneblock_cuda(src0_d, dst_d, ncols, nrows, k, stream);
+        return;
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {

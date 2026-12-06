@@ -17812,7 +17812,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // w2 qwen4-qsa-indexer: pooled keys gathered from the key cache
+    // w2 qwen4-qsa-indexer: pooled keys gathered from the key cache, one block top-k of few long rows
     for (ggml_type type_K : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (int64_t n_pool : {1000, 24576}) {
             for (int64_t nb : {1, 3, 512}) {
@@ -17820,6 +17820,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    for (int ne0 : {2048, 24576, 49152}) {
+        for (int nrows : {1, 3, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ne0, nrows, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ne0, nrows, 1, 1}, 512, true));
+            test_cases.emplace_back(new test_top_k_inf({ne0, nrows, 1, 1}, 512));
+        }
+    }
+    // rows of 1025 columns and k = ne0: every column is picked
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1025, 1, 1, 1}, 1025));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1025, 3, 1, 1}, 512, true));
 
     return test_cases;
 }
@@ -17875,12 +17885,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post_gate3(2048, 256, n_tokens, true)); // Qwen4-35B-A3B
     }
 
-    // w2 qwen4-qsa-indexer: decode (1 row), MTP verify (3 rows) and a prompt batch of the QSA gather at 32k to 192k of context
+    // w2 qwen4-qsa-indexer: decode (1 row), MTP verify (3 rows) and a prompt batch of the QSA selection at 32k to 192k of context
     for (ggml_type type_K : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (int64_t n_pool : {8192, 24576, 49152}) {
             for (int64_t nb : {1, 3, 512}) {
                 test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_pool, nb));
             }
+        }
+    }
+    for (int ne0 : {8192, 24576, 49152}) {
+        for (int nrows : {1, 3, 8, 512}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ne0, nrows, 1, 1}, 512));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ne0, nrows, 1, 1}, 512, true));
         }
     }
 
