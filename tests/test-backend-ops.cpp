@@ -9403,6 +9403,110 @@ struct test_top_k_inf : public test_top_k {
     }
 };
 
+// top_k over rows of which only a prefix or a suffix is finite and the rest is -inf, like the QSA indexer scores of
+// the pools a token cannot see. Rows have fewer or more finite values than k. Every one of the k slots must hold a
+// distinct column in [0, ne0), and the finite columns picked must be the same as the reference's; which -inf columns
+// fill the remaining slots is not specified.
+struct test_top_k_masked : public test_top_k {
+    const bool suffix; // the finite values are at the end of the row
+
+    test_top_k_masked(std::array<int64_t, 4> ne, int k, bool suffix)
+        : test_top_k(GGML_TYPE_F32, ne, k, false), suffix(suffix) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + (suffix ? ",finite=suffix" : ",finite=prefix");
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    // the -inf columns may differ between runs
+    bool deterministic(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return false;
+    }
+
+    // finite values in row r: fewer than k in row 0, then growing to most of the row
+    int64_t n_finite(int64_t r) const {
+        const int64_t nr = n_rows();
+        if (r == 0) {
+            return std::max<int64_t>(1, std::min<int64_t>(ne[0], k/2 + 1));
+        }
+        return std::max<int64_t>(1, ne[0]*r/nr + (r % 2 ? 3 : -1));
+    }
+
+    int64_t n_rows() const {
+        return ne[1]*ne[2]*ne[3];
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        const int64_t cols = ne[0];
+        const int64_t rows = n_rows();
+        GGML_ASSERT(n == (size_t) (rows * k));
+
+        std::vector<float> src(cols*rows);
+        ggml_backend_tensor_get(input, src.data(), 0, src.size()*sizeof(float));
+
+        double bad = 0.0;
+        for (int64_t r = 0; r < rows; ++r) {
+            std::vector<int32_t> ia(k);
+            std::vector<int32_t> ib(k);
+            std::vector<float>   fa;
+            std::vector<float>   fb;
+            int64_t ninf_a = 0;
+            int64_t ninf_b = 0;
+            for (int c = 0; c < k; ++c) {
+                ia[c] = (int32_t) a[r*k + c];
+                ib[c] = (int32_t) b[r*k + c];
+                // an index outside the row is an error on its own, and is not dereferenced
+                for (const int32_t i : {ia[c], ib[c]}) {
+                    if (i < 0 || i >= cols) {
+                        bad += 1.0;
+                    }
+                }
+                if (ia[c] >= 0 && ia[c] < cols) {
+                    const float v = src[r*cols + ia[c]];
+                    if (std::isinf(v) && v < 0) { ninf_a++; } else { fa.push_back(v); }
+                }
+                if (ib[c] >= 0 && ib[c] < cols) {
+                    const float v = src[r*cols + ib[c]];
+                    if (std::isinf(v) && v < 0) { ninf_b++; } else { fb.push_back(v); }
+                }
+            }
+            // no column twice
+            std::sort(ia.begin(), ia.end());
+            std::sort(ib.begin(), ib.end());
+            bad += std::adjacent_find(ia.begin(), ia.end()) != ia.end();
+            bad += std::adjacent_find(ib.begin(), ib.end()) != ib.end();
+            // the same finite values (they are distinct), and as many -inf fills
+            std::sort(fa.begin(), fa.end());
+            std::sort(fb.begin(), fb.end());
+            bad += fa != fb;
+            bad += ninf_a != ninf_b;
+        }
+        return bad;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                const int64_t nf = std::min<int64_t>(t->ne[0], n_finite(r));
+                // distinct finite values in random order, the rest -inf
+                std::vector<float> fin(nf);
+                for (int64_t i = 0; i < nf; i++) {
+                    fin[i] = 0.25f*(float) i - 3.0f;
+                }
+                std::shuffle(fin.begin(), fin.end(), rng);
+                std::vector<float> data(t->ne[0], -INFINITY);
+                const int64_t first = suffix ? t->ne[0] - nf : 0;
+                std::copy(fin.begin(), fin.end(), data.begin() + first);
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
 // MoE router pattern: MUL_MAT[prec=F32] -> SOFT_MAX -> ARGSORT -> VIEW
 struct test_moe_router_prec_f32 : public test_case {
     const int64_t k_dim;
@@ -12780,6 +12884,7 @@ struct test_lightning_indexer_gather : public test_case {
     const ggml_type type_K; // type of the key cache
     const int64_t n_pool;   // pooled keys gathered
     const int64_t nb;       // batch size
+    const int64_t head;     // first cell of the cache view: a KV head != 0, as with a unified cache holding other sequences
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -12787,7 +12892,7 @@ struct test_lightning_indexer_gather : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(type_K, n_pool, nb);
+        return VARS_TO_STR4(type_K, n_pool, nb, head);
     }
 
     double max_nmse_err() override {
@@ -12801,16 +12906,17 @@ struct test_lightning_indexer_gather : public test_case {
         return ((2 * 128 + 2) * 4 + 1) * n_pool * nb;
     }
 
-    test_lightning_indexer_gather(ggml_type type_K = GGML_TYPE_Q8_0, int64_t n_pool = 1000, int64_t nb = 1)
-        : type_K(type_K), n_pool(n_pool), nb(nb) {}
+    test_lightning_indexer_gather(ggml_type type_K = GGML_TYPE_Q8_0, int64_t n_pool = 1000, int64_t nb = 1, int64_t head = 0)
+        : type_K(type_K), n_pool(n_pool), nb(nb), head(head) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_cells = n_pool + n_pool/4 + 1;
 
-        // rows: raw key | pooled key, the pooled key is the upper half
-        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 256, n_cells);
+        // rows: raw key | pooled key, the pooled key is the upper half. The view starts at cell head and ends before the
+        // last cells of the cache, so a row index read from the wrong origin lands on cells whose keys differ
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 256, head + n_cells + 7);
         ggml_set_name(cache, "cache");
-        ggml_tensor * pooled = ggml_view_2d(ctx, cache, 128, n_cells, cache->nb[1], ggml_row_size(type_K, 128));
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, 128, n_cells, cache->nb[1], head*cache->nb[1] + ggml_row_size(type_K, 128));
         ggml_set_name(pooled, "pooled_view");
 
         ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
@@ -17817,6 +17923,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_pool : {1000, 24576}) {
             for (int64_t nb : {1, 3, 512}) {
                 test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_pool, nb));
+            }
+        }
+        // the cache view starts at a KV head != 0 (a unified cache with other sequences in front), and n_pool is no
+        // multiple of the 64 keys of a kernel block: 5627 pools ~ 22.5k cells of context at a pool size of 4
+        for (int64_t n_pool : {1001, 5627, 24577}) {
+            for (int64_t nb : {1, 2, 41}) {
+                test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_pool, nb, 3001));
+            }
+        }
+    }
+    // top-k of rows with only a finite prefix or suffix, the rest -inf: the one block path (more than 1024 columns, at
+    // most 8 rows), k = 2048 (the QSA budget, all columns for short rows) and k = 64
+    for (int64_t ne0 : {1025, 4097, 24577}) {
+        for (int64_t nrows = 1; nrows <= 8; ++nrows) {
+            for (int k : {2048, 64}) {
+                for (bool suffix : {false, true}) {
+                    test_cases.emplace_back(new test_top_k_masked({ne0, nrows, 1, 1}, (int) std::min<int64_t>(k, ne0), suffix));
+                }
             }
         }
     }
