@@ -109,6 +109,10 @@ if (GGML_HIP_RCCL)
     add_compile_definitions(GGML_USE_NCCL) # RCCL has the same interface as NCCL.
 endif()
 
+if (GGML_HIP_WARP_SYNC_BUILTINS)
+    add_compile_definitions(GGML_HIP_WARP_SYNC_BUILTINS)
+endif()
+
 if (GGML_HIP_EXPORT_METRICS)
     set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
 endif()
