@@ -457,6 +457,13 @@ enum common_reasoning_format {
     // see: https://github.com/ggml-org/llama.cpp/pull/15408
 };
 
+// what the server does when a request asks for a reasoning_effort level the chat template rejects
+enum common_reasoning_effort_fallback {
+    COMMON_REASONING_EFFORT_FALLBACK_ERROR,   // answer with an error (HTTP 400)
+    COMMON_REASONING_EFFORT_FALLBACK_NEAREST, // use the closest level the template supports (ties: the higher one)
+    COMMON_REASONING_EFFORT_FALLBACK_DROP,    // ignore the requested level: the --reasoning-effort default, else the template default
+};
+
 
 struct lr_opt {
     float    lr0          = 1e-5; // learning rate at first epoch
@@ -698,6 +705,7 @@ struct common_params {
 
     std::map<std::string, std::string> default_template_kwargs;
     bool preserve_reasoning_specified = false;
+    common_reasoning_effort_fallback reasoning_effort_fallback = COMMON_REASONING_EFFORT_FALLBACK_ERROR;
 
     // CLI params
     std::string server_base; // if set, connect to this server instead of starting a new one
