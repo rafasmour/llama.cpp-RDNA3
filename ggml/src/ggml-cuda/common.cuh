@@ -1542,6 +1542,9 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 
+    // one arrival counter per stream for the router top-k fold (topk-moe.cu); each launch sets it back to 0
+    unsigned int * topk_moe_fold_counters = nullptr;
+
     // q8_1 copy of the last quantized mat-vec src1, shared by following mat-vecs with the same src1 data and launch arguments
     struct ggml_cuda_q8_1_cache {
         std::unique_ptr<ggml_cuda_pool_alloc<char>> buf;
