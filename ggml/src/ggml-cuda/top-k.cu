@@ -48,16 +48,13 @@ using namespace cub;
 #    endif
 #endif // GGML_CUDA_TOP_K_SELECT_MAX_K
 
-// one block per row for few long rows, instead of the ten launches of the radix path: 1 enables it, not measured outside HIP
-#ifndef GGML_CUDA_TOP_K_ONEBLOCK
-#    if defined(GGML_USE_HIP)
-#        define GGML_CUDA_TOP_K_ONEBLOCK 1
-#    else
-#        define GGML_CUDA_TOP_K_ONEBLOCK 0
-#    endif
-#endif // GGML_CUDA_TOP_K_ONEBLOCK
+// one block per row for few long rows, instead of the ten launches of the radix path. Off by default: the env
+// GGML_CUDA_TOP_K_ONEBLOCK=1 turns it on, GGML_CUDA_TOP_K_NO_ONEBLOCK=1 turns it off. Not measured outside HIP.
+#ifndef GGML_CUDA_TOP_K_ONEBLOCK_DEFAULT
+#    define GGML_CUDA_TOP_K_ONEBLOCK_DEFAULT 0
+#endif // GGML_CUDA_TOP_K_ONEBLOCK_DEFAULT
 
-// at most this many rows take the one block path, GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS overrides, GGML_CUDA_TOP_K_NO_ONEBLOCK=1 disables
+// at most this many rows take the one block path, GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS overrides
 #ifndef GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS
 #    define GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS 8
 #endif // GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS
@@ -639,9 +636,13 @@ static void top_k_oneblock_cuda(
 }
 
 static bool top_k_oneblock_enabled(int64_t ncols, int64_t nrows, int64_t k) {
-    static const bool disabled = [] {
-        const char * env = getenv("GGML_CUDA_TOP_K_NO_ONEBLOCK");
-        return env != nullptr && strcmp(env, "0") != 0;
+    static const bool enabled = [] {
+        const char * off = getenv("GGML_CUDA_TOP_K_NO_ONEBLOCK");
+        if (off != nullptr && strcmp(off, "0") != 0) {
+            return false;
+        }
+        const char * on = getenv("GGML_CUDA_TOP_K_ONEBLOCK");
+        return on != nullptr ? strcmp(on, "0") != 0 : GGML_CUDA_TOP_K_ONEBLOCK_DEFAULT != 0;
     }();
     static const int64_t max_rows = [] {
         const char * env = getenv("GGML_CUDA_TOP_K_ONEBLOCK_MAX_ROWS");
@@ -649,7 +650,7 @@ static bool top_k_oneblock_enabled(int64_t ncols, int64_t nrows, int64_t k) {
     }();
 
     // short rows are sorted, small k is selected by rounds of a block maximum
-    return GGML_CUDA_TOP_K_ONEBLOCK && !disabled && nrows <= max_rows &&
+    return enabled && nrows <= max_rows &&
         ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && k > GGML_CUDA_TOP_K_SELECT_MAX_K && k <= ncols;
 }
 
