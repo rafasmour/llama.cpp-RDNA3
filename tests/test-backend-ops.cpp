@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -12804,6 +12805,87 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// w2 qwen4-qsa-indexer: the Qwen4 QSA pooled keys. GET_ROWS of the pooled half of the rows of a key cache
+// (a 2-D view at the upper 128 columns, f16 or q8_0), RESHAPE, LIGHTNING_INDEXER with 4 heads: a backend may read the keys
+// from the cache rows without making the f32 copy. The whole graph runs, so the fusion is exercised.
+struct test_lightning_indexer_gather : public test_case {
+    const ggml_type type_K; // type of the key cache
+    const int64_t n_pool;   // pooled keys gathered
+    const int64_t nb;       // batch size
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "LIGHTNING_INDEXER_GATHER";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type_K, n_pool, nb);
+    }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return ((2 * 128 + 2) * 4 + 1) * n_pool * nb;
+    }
+
+    test_lightning_indexer_gather(ggml_type type_K = GGML_TYPE_Q8_0, int64_t n_pool = 1000, int64_t nb = 1)
+        : type_K(type_K), n_pool(n_pool), nb(nb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_cells = n_pool + n_pool/4 + 1;
+
+        // rows: raw key | pooled key, the pooled key is the upper half
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 256, n_cells);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * pooled = ggml_view_2d(ctx, cache, 128, n_cells, cache->nb[1], ggml_row_size(type_K, 128));
+        ggml_set_name(pooled, "pooled_view");
+
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        ggml_set_name(rows, "rows");
+
+        ggml_tensor * k = ggml_reshape_3d(ctx, ggml_get_rows(ctx, pooled, rows), 128, 1, n_pool);
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, nb, 1);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, nb, 1, 1);
+        ggml_set_name(w, "w");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_pool, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op) || t->op != GGML_OP_NONE) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I32) {
+                // a random subset of the cells, in random order
+                std::vector<int32_t> cells(t->ne[0] + t->ne[0]/4 + 1);
+                std::iota(cells.begin(), cells.end(), 0);
+                std::shuffle(cells.begin(), cells.end(), rng);
+                ggml_backend_tensor_set(t, cells.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -17870,6 +17952,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // w2 qwen4-qsa-indexer: pooled keys gathered from the key cache
+    for (ggml_type type_K : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t n_pool : {1000, 24576}) {
+            for (int64_t nb : {1, 3, 512}) {
+                test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_pool, nb));
+            }
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -17922,6 +18013,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post_gate3(2560, 256, n_tokens));       // Qwen4-Exp merged down_inject layout
         test_cases.emplace_back(new test_dsv4_hc_post_gate3(2560, 256, n_tokens, true)); // same, with the lo SILU path
         test_cases.emplace_back(new test_dsv4_hc_post_gate3(2048, 256, n_tokens, true)); // Qwen4-35B-A3B
+    }
+
+    // w2 qwen4-qsa-indexer: decode (1 row), MTP verify (3 rows) and a prompt batch of the QSA gather at 32k to 192k of context
+    for (ggml_type type_K : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t n_pool : {8192, 24576, 49152}) {
+            for (int64_t nb : {1, 3, 512}) {
+                test_cases.emplace_back(new test_lightning_indexer_gather(type_K, n_pool, nb));
+            }
+        }
     }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
