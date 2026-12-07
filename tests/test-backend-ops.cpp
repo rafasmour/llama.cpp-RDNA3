@@ -9914,8 +9914,8 @@ struct test_router_topk_fold : public test_case {
         ggml_tensor * weights_ref = nullptr;
         build_chain(ctx, logits_ref, ids_ref, weights_ref);
 
-        // the ids as F32: rows of a table that holds the expert index
-        id_table = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_expert);
+        // the ids as F32: rows of a table that holds the expert index, one table per token (get_rows batches over ne[2])
+        id_table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert, n_tokens);
         ggml_set_name(id_table, "id_table");
 
         ggml_tensor * d_logits  = ggml_sub(ctx, logits, logits_ref);
@@ -9937,9 +9937,9 @@ struct test_router_topk_fold : public test_case {
         if (exact) {
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                 if (t == id_table) {
-                    std::vector<float> table(n_expert);
-                    for (int64_t i = 0; i < n_expert; ++i) {
-                        table[i] = (float) i;
+                    std::vector<float> table(n_expert*n_tokens);
+                    for (int64_t i = 0; i < n_expert*n_tokens; ++i) {
+                        table[i] = (float) (i % n_expert);
                     }
                     ggml_backend_tensor_set(t, table.data(), 0, ggml_nbytes(t));
                 } else if (t == exp_probs_b) {
