@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#include "unary.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -332,4 +333,50 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             gate_in, gate_out);
+}
+
+// y = scale*x + bias over a contiguous [ncols, nrows] tensor (the SCALE node), and for the first n_lo columns of each row
+// silu(y) into the contiguous [n_lo, nrows] silu_dst. One element per thread, the expressions of scale_f32 and op_silu.
+static __global__ void scale_silu_lo_f32(
+        const float * x, float * y_dst, float * silu_dst,
+        const float scale, const float bias, const int64_t n_lo, const int64_t ncols, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t row = i / ncols;
+    const int64_t col = i - row*ncols;
+
+    const float y = scale * x[i] + bias;
+    y_dst[i] = y;
+    if (col < n_lo) {
+        silu_dst[row*n_lo + col] = ggml_cuda_op_silu_single(y);
+    }
+}
+
+void ggml_cuda_op_scale_silu_lo(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+    const ggml_tensor * x = scale_node->src[0];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(scale_node) && ggml_is_contiguous(silu_node));
+
+    const float scale = ggml_get_op_params_f32(scale_node, 0);
+    const float bias  = ggml_get_op_params_f32(scale_node, 1);
+
+    const int64_t ncols = x->ne[0];
+    const int64_t n_lo  = silu_node->ne[0];
+    const int64_t k     = ggml_nelements(x);
+
+    const int block_size = 256;
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims((k + block_size - 1) / block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(scale_silu_lo_f32, launch_params,
+            (const float *) x->data, (float *) scale_node->data, (float *) silu_node->data,
+            scale, bias, n_lo, ncols, k);
 }

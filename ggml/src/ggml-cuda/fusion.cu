@@ -2466,6 +2466,45 @@ static int ggml_cuda_try_fuse_rms_norm_set_rows(ggml_backend_cuda_context * cuda
     return last - i;
 }
 
+// SCALE(1/hc) -> VIEW(first n_lo columns) -> SILU on the merged [n_lo + hc, T] down_inject matmul output (qwen4exp hc_mix).
+// The SCALE result is also read by the inject view, so it stays an output of the fusion: one kernel writes both it and
+// silu(lo). Same expressions as the separate SCALE and SILU kernels, so the results are bit-identical.
+static int ggml_cuda_try_fuse_hc_scale_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_NO_HC_FUSION") != nullptr;
+    if (disabled || i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    const std::initializer_list<enum ggml_op> ops = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops, { i, i + 2 })) {
+        return 0;
+    }
+
+    ggml_tensor *       scale = cgraph->nodes[i];
+    const ggml_tensor * view  = cgraph->nodes[i + 1];
+    ggml_tensor *       silu  = cgraph->nodes[i + 2];
+
+    const ggml_tensor * x = scale->src[0];
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}}) ||
+            x->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(scale) || !ggml_is_contiguous(silu) ||
+            x->ne[2] != 1 || x->ne[3] != 1 || !ggml_are_same_shape(x, scale) ||
+            view->view_src != scale || view->view_offs != 0 || view->nb[1] != scale->nb[1] ||
+            view->ne[0] > scale->ne[0] || view->ne[1] != scale->ne[1] || view->ne[2] != 1 || view->ne[3] != 1 ||
+            !ggml_are_same_shape(view, silu)) {
+        return 0;
+    }
+
+    // one thread per element: the scale may run in place on x, but the silu result must not touch x
+    if (ggml_cuda_tensors_overlap(silu, x) || ggml_cuda_tensors_overlap(silu, scale) ||
+            (x->data != scale->data && ggml_cuda_tensors_overlap(x, scale))) {
+        return 0;
+    }
+
+    ggml_cuda_op_scale_silu_lo(*cuda_ctx, scale, silu);
+    return 2;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -3230,6 +3269,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
+    }
+
+    if (int n = ggml_cuda_try_fuse_hc_scale_silu(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
