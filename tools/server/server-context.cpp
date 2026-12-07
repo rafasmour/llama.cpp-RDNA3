@@ -4730,6 +4730,17 @@ private:
         // the drafters do not read the features of these rows: the target need not extract them
         const bool spec_skip = spec && batch_before_spec_tail(off);
 
+        // the draft context does not get the skipped rows: drop what it keeps of their sequences, else the rows after
+        // them leave a hole in its positions. the drafts never read positions this far before the end of the prompt
+        if (spec_skip && ctx_dft) {
+            for (int32_t i = off; i < off + batch.view.size(); ++i) {
+                const int32_t id_slot = batch.tokens[i].id_slot;
+                if (i == off || id_slot != batch.tokens[i - 1].id_slot) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
+                }
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -4810,6 +4821,13 @@ private:
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
+
+                // the draft context no longer matches the cached prompts: do not reuse them in the next tasks
+                for (auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        slot.prompt_clear();
+                    }
+                }
 
                 // TODO: handle error
                 throw std::runtime_error("failed to process speculative batch");
