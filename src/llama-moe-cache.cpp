@@ -2503,11 +2503,15 @@ struct llama_moe_cache::impl {
     // large batches do not evict, but they put the experts they use most in the empty slots, e.g. after the model is loaded
     // all expert tensors of the layer are uploaded at once, so the copies of the other tensors of the layer read them from the cache
     void fill_experts(ggml_backend_t backend, const ggml_tensor * w, const int32_t * counts, int64_t n_expert) {
-        const auto it = bindings.find(w);
-        if (it == bindings.end()) {
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+        if (it_dev == devices.end()) {
             return;
         }
-        const int32_t il = it->second.il;
+        const binding * pb = find_binding_dev(w, (int32_t) (it_dev - devices.begin()));
+        if (pb == nullptr) {
+            return;
+        }
+        const int32_t il = pb->il;
         const layer & l = layers[il];
         group & g = groups[l.ig];
         int32_t * slots = g.lru.slot_map[il];

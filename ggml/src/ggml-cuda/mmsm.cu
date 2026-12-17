@@ -1,3 +1,10 @@
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-fastdiv.cuh"
+#include "common-float.cuh"
+#include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "mmsm.cuh"
 
 #define MMSM_TILE 32 // rows of src0 and columns of src1 per block, and the K step

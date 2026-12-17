@@ -1,3 +1,7 @@
+#include "ggml-cuda/common-arch.cuh"
+#include "ggml-cuda/common-fastdiv.cuh"
+#include "ggml-cuda/common-float.cuh"
+#include "ggml-cuda/common-math.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
@@ -765,7 +769,7 @@ bool ggml_cuda_topk_moe_router_fold_supported(ggml_backend_cuda_context & ctx, c
     }
 
     // the unfused graph must take mul_mat_vec_f
-    if (!ggml_cuda_should_use_mmvf(w, x->type, cc, warp_size, n_tokens, /*mul_mat_id =*/ false)) {
+    if (!ggml_cuda_should_use_mmvf(w, x->type, GGML_TYPE_F32, cc, warp_size, n_tokens, /*mul_mat_id =*/ false)) {
         return false;
     }
 
